@@ -189,10 +189,11 @@ int main() {
         SaveResult(output_dir / "custom_voice_nonstream.wav", result);
       }
 
-      // 4. CustomVoice 流式，分段生成并把最近几段 code 作为下一段 anchor。
+      // 4. CustomVoice 流式，连续复用 KV；KV 过长时用 pinned/recent anchors 重建 prompt。
       {
         qwen3tts::SegmentStreamOptions stream_options;
         stream_options.generation = generation;
+        stream_options.max_kv_cache_len = 256;
         stream_options.kv_anchor_segment_count = 4;
         auto chunks = custom.StreamCustomVoice(deltas, speaker, language, custom_instruct, stream_options);
         SaveStreamResult(output_dir / "custom_voice_stream.wav", chunks);
@@ -209,10 +210,11 @@ int main() {
         SaveResult(output_dir / "voice_design_nonstream.wav", result);
       }
 
-      // 6. VoiceDesign 流式，保留首段 pinned anchor，并滚动保留最近几段 anchor。
+      // 6. VoiceDesign 流式，连续复用 KV；KV 过长时保留首段 pinned anchor 和最近几段 anchor。
       {
         qwen3tts::SegmentStreamOptions stream_options;
         stream_options.generation = generation;
+        stream_options.max_kv_cache_len = 256;
         stream_options.kv_anchor_segment_count = 3;
         stream_options.pinned_anchor_segment_count = 1;
         stream_options.min_text_chunk_chars = 16;

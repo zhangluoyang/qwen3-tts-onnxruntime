@@ -5,20 +5,15 @@ import numpy as np
 from src.builders import PromptInputs, VoiceDesignPromptBuilder
 from src.models import (
     AudioGenerationOutputs,
-    ConditionedSegmentStreamingSession,
     GenerationTimer,
     Qwen3TTSOnnxModelBase,
+    StreamingSessionBase,
     TalkerPrefillOutputs,
 )
 
 
-class VoiceDesignStreamingSession(ConditionedSegmentStreamingSession):
-    """VoiceDesign 的分段重组 prompt 流式会话。
-
-    每个 segment 都重新构建完整的 VoiceDesign non-streaming prompt；
-    最近若干段已生成的 codec codes 会作为 anchor 放进下一段 prompt 前缀，
-    因此不会再沿用旧流式路径里不断增长的 KV cache。
-    """
+class VoiceDesignStreamingSession(StreamingSessionBase):
+    """VoiceDesign 连续 KV 流式会话；KV 超限时用 pinned/recent anchors 重建 prompt。"""
 
     stream_debug_prefix = "design_segment"
     stream_debug_mode = "voice_design_segment_prompt"
@@ -41,19 +36,18 @@ class VoiceDesignStreamingSession(ConditionedSegmentStreamingSession):
             **kwargs,
         )
 
-    def _build_segment_prompt(
+    def _build_streaming_prompt(
         self,
-        segment: str,
-        anchor_text: str,
-        anchor_code: np.ndarray | None,
+        initial_text: str,
+        include_initial_eos: bool,
+        anchor_text: str = "",
+        anchor_code: np.ndarray | None = None,
     ) -> PromptInputs:
-        # VoiceDesign 的 instruct 每段都会重新放进 prompt；
-        # anchor_text/anchor_code 只负责携带最近几段生成过的上下文音频。
-        return self.model.prompt_builder.build(
-            text=segment,
+        return self.model.prompt_builder.build_streaming(
             instruct=self.instruct or "",
             language=self.language,
-            non_streaming_mode=True,
+            initial_text=initial_text,
+            include_initial_eos=include_initial_eos,
             anchor_text=anchor_text,
             anchor_code=anchor_code,
         )
@@ -154,6 +148,7 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
         pinned_anchor_segment_count: int = 1,
+        max_tts_pad_steps: int | None = None,
     ):
         # 返回可手动 push_text/end_text 的会话；默认 audio_chunk_frames=300，
         return VoiceDesignStreamingSession(
@@ -178,6 +173,7 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
             pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_tts_pad_steps=max_tts_pad_steps,
         )
 
     def stream_voice_design(
@@ -203,6 +199,7 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
         pinned_anchor_segment_count: int = 1,
+        max_tts_pad_steps: int | None = None,
     ):
         # 便捷 generator：自动创建 session、推入所有文本 delta，并在最后收尾 flush。
         session = self.create_voice_design_stream(
@@ -226,5 +223,6 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
             pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_tts_pad_steps=max_tts_pad_steps,
         )
         yield from self._iter_text_delta_stream(session, text_deltas)

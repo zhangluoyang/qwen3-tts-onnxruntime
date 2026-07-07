@@ -48,6 +48,7 @@ struct CloneInputs {
   Int64Tensor attention_mask;
   FloatTensor trailing_text_hidden;
   FloatTensor tts_pad_embed;
+  FloatTensor tts_eos_embed;
   Int64Tensor ref_code;
 };
 
@@ -62,15 +63,6 @@ struct CloneResult {
 
 class ClonePipeline {
  public:
-  explicit ClonePipeline(CloneRuntimeConfig config);
-
-  CloneResult Run(const CloneInputs& inputs);
-  CloneResult Run(const CloneInputs& inputs, std::mt19937_64* rng);
-  CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config);
-  CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config, std::mt19937_64* rng);
-  std::vector<std::pair<std::string, double>> SessionLoadTimings() const;
-
- private:
   struct TalkerState {
     std::vector<float> logits;
     Ort::Value last_hidden{nullptr};
@@ -85,13 +77,27 @@ class ClonePipeline {
     double talker_core_decode_seconds = 0.0;
   };
 
+  explicit ClonePipeline(CloneRuntimeConfig config);
+
+  CloneResult Run(const CloneInputs& inputs);
+  CloneResult Run(const CloneInputs& inputs, std::mt19937_64* rng);
+  CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config);
+  CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config, std::mt19937_64* rng);
+  std::vector<std::pair<std::string, double>> SessionLoadTimings() const;
+
   TalkerState RunPrefill(const CloneInputs& inputs);
   DecodeStepOutput RunDecodeStep(TalkerState state, int64_t first_token, const FloatTensor& text_embed);
   FloatTensor TextEmbedForStep(const CloneInputs& inputs, int64_t step) const;
   FloatTensor DecodeAudio(const Int64Tensor& full_codes, int64_t context_frames) const;
+  FloatTensor DecodeAudioChunk(const Int64Tensor& code_chunk, int64_t context_frames) const;
+  Int64Tensor MakeGeneratedCodes(const std::vector<int64_t>& frames) const;
+  int64_t NumCodeGroups() const { return config_.num_code_groups; }
+  int64_t DecodeUpsampleRate() const { return config_.decode_upsample_rate; }
+  int64_t AudioSampleRate() const { return config_.audio_sample_rate; }
+
+ private:
   std::vector<std::string> TalkerOutputNames() const;
   std::unordered_set<std::string> TalkerDeviceOutputs() const;
-  Int64Tensor MakeGeneratedCodes(const std::vector<int64_t>& frames) const;
 
   CloneRuntimeConfig config_;
   Ort::Env env_;

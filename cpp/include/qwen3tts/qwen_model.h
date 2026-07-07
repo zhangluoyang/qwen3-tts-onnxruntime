@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <random>
@@ -47,13 +48,29 @@ struct GenerationOptions {
   uint64_t seed = 1234;
 };
 
+GenerationOptions CustomVoiceGenerationOptions();
+
+enum class StreamContextMode {
+  kRefCodeIcl,
+  kSpeakerEmbedding,
+};
+
 struct SegmentStreamOptions {
   GenerationOptions generation;
+  int64_t audio_chunk_frames = 300;
+  int64_t left_context_frames = 25;
   int min_text_chunk_chars = 20;
   int max_text_chunk_chars = 80;
+  int64_t max_kv_cache_len = -1;
   int kv_anchor_segment_count = 3;
-  int pinned_anchor_segment_count = 0;
+  int pinned_anchor_segment_count = 1;
+  int64_t max_anchor_code_frames = 360;
+  int64_t max_tts_pad_steps = -1;
+  bool debug_stream = false;
+  StreamContextMode context_mode = StreamContextMode::kRefCodeIcl;
 };
+
+SegmentStreamOptions BaseCloneStreamOptions();
 
 struct VoiceCloneReference {
   std::filesystem::path audio_path;
@@ -152,6 +169,20 @@ class Qwen3TTSOnnxModelBase {
                                      bool non_streaming_mode,
                                      const std::string& anchor_text,
                                      const Int64Tensor& anchor_code) const;
+  CloneInputs BuildStreamingConditionedPrompt(const std::string& initial_text,
+                                              const FloatTensor& codec_input,
+                                              const std::string& instruct,
+                                              bool include_initial_eos,
+                                              const std::string& anchor_text,
+                                              const Int64Tensor& anchor_code) const;
+
+  using StreamingPromptBuilder = std::function<CloneInputs(const std::string& initial_text,
+                                                           bool include_initial_eos,
+                                                           const std::string& anchor_text,
+                                                           const Int64Tensor& anchor_code)>;
+  std::vector<CloneResult> RunContinuousStream(const std::vector<std::string>& text_deltas,
+                                               const SegmentStreamOptions& options,
+                                               const StreamingPromptBuilder& prompt_builder);
 
   Qwen3TTSModelConfig config_;
   ModelIds ids_;
@@ -180,6 +211,10 @@ class BaseQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
                                             const std::string& language = "auto",
                                             bool x_vector_only_mode = false,
                                             bool non_streaming_mode = false) const;
+  CloneInputs BuildCloneStreamingPrompt(const std::string& initial_text,
+                                        const std::string& language,
+                                        const FloatTensor& ref_spk_embedding,
+                                        bool include_initial_eos) const;
   CloneResult GenerateCloneAudioFromReference(const std::string& text,
                                               const VoiceCloneReference& reference,
                                               const std::string& language = "auto",
@@ -189,7 +224,7 @@ class BaseQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
   std::vector<CloneResult> StreamCloneAudioFromReference(const std::vector<std::string>& text_deltas,
                                                          const VoiceCloneReference& reference,
                                                          const std::string& language = "auto",
-                                                         const SegmentStreamOptions& options = SegmentStreamOptions{});
+                                                         const SegmentStreamOptions& options = BaseCloneStreamOptions());
 };
 
 class CustomQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
@@ -208,7 +243,13 @@ class CustomQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
                                   const std::string& speaker,
                                   const std::string& language = "auto",
                                   const std::string& instruct = "",
-                                  const GenerationOptions& options = GenerationOptions{});
+                                  const GenerationOptions& options = CustomVoiceGenerationOptions());
+  CloneResult GenerateCustomVoice(const std::string& text,
+                                  const std::string& speaker,
+                                  const std::string& language,
+                                  const std::string& instruct,
+                                  bool non_streaming_mode,
+                                  const GenerationOptions& options = CustomVoiceGenerationOptions());
   std::vector<CloneResult> StreamCustomVoice(const std::vector<std::string>& text_deltas,
                                              const std::string& speaker,
                                              const std::string& language = "auto",

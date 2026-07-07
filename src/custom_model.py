@@ -1,12 +1,7 @@
 from src.models import *
 
-class ConditionedStreamingSession(ConditionedSegmentStreamingSession):
-    """CustomVoice 的分段重组 prompt 流式会话。
-
-    每个 segment 都重新构建完整的 CustomVoice non-streaming prompt；
-    最近若干段已生成的 codec codes 会作为 anchor 放进下一段 prompt 前缀，
-    因此不会再沿用旧流式路径里不断增长的 KV cache。
-    """
+class ConditionedStreamingSession(StreamingSessionBase):
+    """CustomVoice 连续 KV 流式会话；KV 超限时用 pinned/recent anchors 重建 prompt。"""
 
     stream_debug_prefix = "custom_segment"
     stream_debug_mode = "custom_voice_segment_prompt"
@@ -27,20 +22,19 @@ class ConditionedStreamingSession(ConditionedSegmentStreamingSession):
             **kwargs,
         )
 
-    def _build_segment_prompt(
+    def _build_streaming_prompt(
         self,
-        segment: str,
-        anchor_text: str,
-        anchor_code: np.ndarray | None,
+        initial_text: str,
+        include_initial_eos: bool,
+        anchor_text: str = "",
+        anchor_code: np.ndarray | None = None,
     ) -> PromptInputs:
-        # CustomVoice 的 speaker/language/instruct 条件每段都会重新放进 prompt；
-        # anchor_text/anchor_code 只负责携带最近几段生成过的上下文音频。
-        return self.model.prompt_builder.build(
-            text=segment,
+        return self.model.prompt_builder.build_streaming(
             speaker=self.speaker or "",
             language=self.language,
             instruct=self.instruct,
-            non_streaming_mode=True,
+            initial_text=initial_text,
+            include_initial_eos=include_initial_eos,
             anchor_text=anchor_text,
             anchor_code=anchor_code,
         )
@@ -149,6 +143,8 @@ class CustomQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         debug_stream: bool = False,
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
+        pinned_anchor_segment_count: int = 1,
+        max_tts_pad_steps: int | None = None,
     ):
         # 创建可手动 push_text/end_text 的会话，适合接 WebSocket/SSE 这种增量文本源。
         return ConditionedStreamingSession(
@@ -173,6 +169,8 @@ class CustomQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             debug_stream=debug_stream,
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
+            pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_tts_pad_steps=max_tts_pad_steps,
         )
 
     def stream_custom_voice(
@@ -198,6 +196,8 @@ class CustomQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         debug_stream: bool = False,
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
+        pinned_anchor_segment_count: int = 1,
+        max_tts_pad_steps: int | None = None,
     ):
         # 便捷 generator：把 text_deltas 逐段推入 session，并在末尾自动 end_text。
         # 返回的每个 chunk 都是 AudioGenerationOutputs，chunk.audio 是本次新增 PCM。
@@ -222,5 +222,7 @@ class CustomQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             debug_stream=debug_stream,
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
+            pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_tts_pad_steps=max_tts_pad_steps,
         )
         yield from self._iter_text_delta_stream(session, text_deltas)

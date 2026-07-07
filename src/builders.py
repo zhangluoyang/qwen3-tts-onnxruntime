@@ -491,6 +491,8 @@ class Qwen3TTSPromptBuilder:
         instruct: Optional[str] = None,
         initial_text: str = "",
         include_initial_eos: bool = False,
+        anchor_text: str = "",
+        anchor_code: Optional[np.ndarray] = None,
     ) -> PromptInputs:
         input_id = self.tokenize(self.build_assistant_text(initial_text or ""))
         instruct_embed = self._instruct_embed(instruct)
@@ -499,6 +501,30 @@ class Qwen3TTSPromptBuilder:
         role_embed = self.text_project(input_id[:, :3])
         codec_part = self._role_aligned_codec_part(codec_input, tts_bos_embed, tts_pad_embed)
         talker_input_embed = np.concatenate([role_embed, codec_part], axis=1)
+        anchor_code, anchor_code_len = self._normalize_anchor_code(anchor_code)
+        initial_codec_embed = codec_input[:, -1:].astype(self.dtype, copy=False)
+
+        if anchor_code_len > 0:
+            anchor_text_ids = self.target_text_ids(anchor_text or "")
+            anchor_text_embed = (
+                self.text_project(anchor_text_ids)
+                if anchor_text_ids.shape[1]
+                else np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
+            )
+            if anchor_text_embed.shape[1]:
+                codec_pad = self.codec_embed(
+                    np.full((1, anchor_text_embed.shape[1]), int(self.talker_config["codec_pad_id"]), dtype=np.int64)
+                )
+                talker_input_embed = np.concatenate([talker_input_embed, anchor_text_embed + codec_pad], axis=1)
+            codec_bos = self.codec_embed(np.array([[int(self.talker_config["codec_bos_id"])]], dtype=np.int64))
+            anchor_codec_embed = self.ref_code_embed(anchor_code)
+            initial_codec_embed = anchor_codec_embed[:, -1:].astype(self.dtype, copy=False)
+            codec_side = np.concatenate([codec_bos, anchor_codec_embed], axis=1)
+            codec_side = codec_side + np.broadcast_to(
+                tts_pad_embed,
+                (1, codec_side.shape[1], tts_pad_embed.shape[-1]),
+            ).copy()
+            talker_input_embed = np.concatenate([talker_input_embed, codec_side], axis=1)
 
         target_text_hidden = (
             self.text_project(input_id[:, 3:-5])
@@ -517,7 +543,6 @@ class Qwen3TTSPromptBuilder:
         # 与第一个目标文本 embedding 相加后放进 prefill。这样 prefill 输出的 logits
         # 已经可以直接 sample 第 0 帧 codec，后续统一走 sample_then_advance。
         first_text_embed = target_text_hidden[:, :1]
-        initial_codec_embed = codec_input[:, -1:].astype(self.dtype, copy=False)
         first_decode_embed = first_text_embed + initial_codec_embed
         talker_input_embed = np.concatenate([talker_input_embed, first_decode_embed], axis=1)
         trailing_text_hidden = target_text_hidden[:, 1:]
@@ -530,6 +555,10 @@ class Qwen3TTSPromptBuilder:
                 "initial_codec_embed": np.ascontiguousarray(initial_codec_embed),
                 "first_text_embed_in_prefill": True,
                 "initial_text": initial_text or "",
+                "anchor_text": str(anchor_text or ""),
+                "anchor_code_len": int(anchor_code_len),
+                "decode_context_code_len": int(anchor_code_len),
+                "ref_code": anchor_code if anchor_code_len > 0 else None,
             }
         )
         return prompt
@@ -818,6 +847,7 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
 
             codec_embed = self.ref_code_embed(ref_code_for_metadata)
             initial_codec_embed = codec_embed[:, -1:].astype(self.dtype, copy=False)
+            codec_embed = np.concatenate([codec_bos_embed, codec_embed], axis=1)
             if text_embed.shape[1] > codec_embed.shape[1]:
                 trailing_text_hidden = text_embed[:, codec_embed.shape[1]:].astype(self.dtype, copy=False)
                 text_embed = text_embed[:, : codec_embed.shape[1]]
@@ -1078,6 +1108,8 @@ class CustomVoicePromptBuilder(Qwen3TTSPromptBuilder):
         instruct: Optional[str] = None,
         initial_text: str = "",
         include_initial_eos: bool = False,
+        anchor_text: str = "",
+        anchor_code: Optional[np.ndarray] = None,
     ) -> PromptInputs:
         if instruct and self.is_0p6b_model():
             raise ValueError("0.6B CustomVoice does not support instruct; only 1.7B CustomVoice allows instruct.")
@@ -1087,6 +1119,8 @@ class CustomVoicePromptBuilder(Qwen3TTSPromptBuilder):
             instruct=instruct,
             initial_text=initial_text,
             include_initial_eos=include_initial_eos,
+            anchor_text=anchor_text,
+            anchor_code=anchor_code,
         )
         prompt.metadata.update(
             {
@@ -1163,6 +1197,8 @@ class VoiceDesignPromptBuilder(Qwen3TTSPromptBuilder):
         language: str = "auto",
         initial_text: str = "",
         include_initial_eos: bool = False,
+        anchor_text: str = "",
+        anchor_code: Optional[np.ndarray] = None,
     ) -> PromptInputs:
         codec_input = self._codec_conditioning(language=language)
         prompt = self._build_streaming_conditioned_prompt(
@@ -1170,6 +1206,8 @@ class VoiceDesignPromptBuilder(Qwen3TTSPromptBuilder):
             instruct=instruct,
             initial_text=initial_text,
             include_initial_eos=include_initial_eos,
+            anchor_text=anchor_text,
+            anchor_code=anchor_code,
         )
         prompt.metadata.update(
             {

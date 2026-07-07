@@ -24,10 +24,14 @@ class MainTokenSampler {
   explicit MainTokenSampler(SamplingOptions options);
   MainTokenSampler(SamplingOptions options, std::mt19937_64* rng);
 
-  int64_t Sample(const std::vector<float>& logits, const std::vector<int64_t>& generated_first_tokens);
+  int64_t Sample(const std::vector<float>& logits,
+                 const std::vector<int64_t>& generated_first_tokens,
+                 bool suppress_eos = false);
 
  private:
-  void ApplyMasks(std::vector<float>& scores, const std::vector<int64_t>& generated_first_tokens) const;
+  void ApplyMasks(std::vector<float>& scores,
+                  const std::vector<int64_t>& generated_first_tokens,
+                  bool suppress_eos) const;
   int64_t Greedy(const std::vector<float>& scores) const;
   int64_t SampleTopKTopP(const std::vector<float>& scores);
 

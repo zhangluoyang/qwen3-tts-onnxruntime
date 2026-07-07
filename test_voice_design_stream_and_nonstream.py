@@ -40,31 +40,11 @@ STREAM_TEXT_DELTAS = [
     "待到后来与萧炎并肩而行，",
     "那双素来沉静的眸子终于多了几分生机与暖意，",
     "宛如被春风拂过的寒潭，",
-    "泛起粼粼波光。",
-    "小医仙身着淡紫色长裙,",
-    "纤细腰肢束着一条银丝软带,",
-    "一头乌黑长发如瀑般垂至腰际,",
-    "几缕碎发轻掩着那张清丽中略带苍白的俏脸；",
-    "她眉如远山含黛，",
-    "眸若秋水映月，",
-    "唇边总挂着一丝若有若无的浅笑，",
-    "仿佛能化解世间所有伤痛——然而那笑意深处却藏着一抹令人心疼的孤寂，",
-    "那是厄难毒体与生俱来的诅咒，",
-    "是她以毕生之力抗争的宿命；",
-    "玉手纤纤，",
-    "指尖时常萦绕着淡淡的七彩毒雾，",
-    "却偏偏能用这些夺人性命的毒物炼就救死扶伤的灵药，",
-    "一如她矛盾而动人的存在：",
-    "既是令人闻风丧胆的毒女，",
-    "又是那个在青山镇小医馆里温柔为穷苦百姓诊治的善良姑娘，",
-    "待到后来与萧炎并肩而行，",
-    "那双素来沉静的眸子终于多了几分生机与暖意，",
-    "宛如被春风拂过的寒潭，",
     "泛起粼粼波光。"
 ]
 
 STREAM_TEXT = "".join(STREAM_TEXT_DELTAS)
-DEBUG_STREAM = False
+DEBUG_STREAM = True
 KV_ANCHOR_SEGMENT_COUNT = 3
 PINNED_ANCHOR_SEGMENT_COUNT = 1
 MIN_TEXT_CHUNK_CHARS = 16
@@ -124,7 +104,7 @@ def main() -> None:
         STREAM_TEXT_DELTAS,
         instruct=INSTRUCT,
         language=LANGUAGE,
-        max_kv_cache_len=512,
+        max_kv_cache_len=256,
         kv_anchor_segment_count=KV_ANCHOR_SEGMENT_COUNT,
         pinned_anchor_segment_count=PINNED_ANCHOR_SEGMENT_COUNT,
         min_text_chunk_chars=MIN_TEXT_CHUNK_CHARS,

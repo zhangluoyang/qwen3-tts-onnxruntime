@@ -39,10 +39,11 @@ MainTokenSampler::MainTokenSampler(SamplingOptions options, std::mt19937_64* rng
     : options_(options), owned_rng_(options.seed), rng_(rng == nullptr ? &owned_rng_ : rng) {}
 
 int64_t MainTokenSampler::Sample(const std::vector<float>& logits,
-                                 const std::vector<int64_t>& generated_first_tokens) {
+                                 const std::vector<int64_t>& generated_first_tokens,
+                                 bool suppress_eos) {
   if (logits.empty()) throw std::invalid_argument("empty logits");
   std::vector<float> scores = logits;
-  ApplyMasks(scores, generated_first_tokens);
+  ApplyMasks(scores, generated_first_tokens, suppress_eos);
   if (!options_.do_sample) return Greedy(scores);
 
   if (options_.temperature > 0.0f && options_.temperature != 1.0f) {
@@ -54,7 +55,8 @@ int64_t MainTokenSampler::Sample(const std::vector<float>& logits,
 }
 
 void MainTokenSampler::ApplyMasks(std::vector<float>& scores,
-                                  const std::vector<int64_t>& generated_first_tokens) const {
+                                  const std::vector<int64_t>& generated_first_tokens,
+                                  bool suppress_eos) const {
   if (options_.repetition_penalty != 1.0f && !generated_first_tokens.empty()) {
     std::vector<int64_t> tokens = generated_first_tokens;
     std::sort(tokens.begin(), tokens.end());
@@ -71,7 +73,7 @@ void MainTokenSampler::ApplyMasks(std::vector<float>& scores,
   for (int64_t token = start; token < end; ++token) {
     if (token != options_.eos_token_id) scores[static_cast<size_t>(token)] = kNegInf;
   }
-  if (static_cast<int64_t>(generated_first_tokens.size()) < options_.min_new_tokens &&
+  if ((suppress_eos || static_cast<int64_t>(generated_first_tokens.size()) < options_.min_new_tokens) &&
       options_.eos_token_id >= 0 && options_.eos_token_id < static_cast<int64_t>(scores.size())) {
     scores[static_cast<size_t>(options_.eos_token_id)] = kNegInf;
   }

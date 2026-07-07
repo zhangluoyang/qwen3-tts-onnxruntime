@@ -336,6 +336,7 @@ CloneInputs ProductCloneRuntime::BuildPrompt(const ProductCloneRequest& request,
                   std::vector<int64_t>(static_cast<size_t>(inputs.inputs_embeds.shape()[1]), 1));
   inputs.trailing_text_hidden = tts_pad_embed;
   inputs.tts_pad_embed = tts_pad_embed;
+  inputs.tts_eos_embed = tts_eos_embed;
   inputs.ref_code = ref_code;
   return inputs;
 }

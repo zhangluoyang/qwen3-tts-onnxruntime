@@ -231,23 +231,13 @@ FloatTensor ClonePipeline::DecodeAudio(const Int64Tensor& full_codes, int64_t co
     int64_t input_start = start_frame - left_context;
     Int64Tensor code_chunk = SliceCodes(full_codes, input_start, end_frame);
 
-    std::unordered_map<std::string, Ort::Value> feed;
-    feed.emplace("audio_codes", tokenizer_decode_.MakeInt64Input(code_chunk));
-    std::vector<int64_t> context_value{left_context};
-    feed.emplace("context_frames", tokenizer_decode_.MakeInt64Input({}, context_value));
-    auto outputs = tokenizer_decode_.RunIo(feed, {"audio_values", "lengths"}, {});
-    FloatTensor audio_values = tokenizer_decode_.CopyFloatTensor(outputs[0]);
-    Int64Tensor lengths = tokenizer_decode_.CopyInt64Tensor(outputs[1]);
+    FloatTensor audio_values = DecodeAudioChunk(code_chunk, left_context);
 
     int64_t expected = (end_frame - start_frame) * config_.decode_upsample_rate;
-    int64_t reported = lengths.empty() ? static_cast<int64_t>(audio_values.size()) : lengths.values()[0];
-    if (reported > static_cast<int64_t>(audio_values.size())) {
-      throw std::runtime_error("tokenizer decode output is shorter than its reported length");
-    }
-    if (reported < expected || static_cast<int64_t>(audio_values.size()) < expected) {
+    if (static_cast<int64_t>(audio_values.size()) < expected) {
       throw std::runtime_error("tokenizer decode returned fewer samples than expected");
     }
-    const int64_t valid_end = std::min<int64_t>(reported, static_cast<int64_t>(audio_values.size()));
+    const int64_t valid_end = static_cast<int64_t>(audio_values.size());
     chunks.insert(chunks.end(),
                   audio_values.values().begin() + static_cast<std::ptrdiff_t>(valid_end - expected),
                   audio_values.values().begin() + static_cast<std::ptrdiff_t>(valid_end));
@@ -255,6 +245,26 @@ FloatTensor ClonePipeline::DecodeAudio(const Int64Tensor& full_codes, int64_t co
   }
   const int64_t sample_count = static_cast<int64_t>(chunks.size());
   return FloatTensor({sample_count}, std::move(chunks));
+}
+
+FloatTensor ClonePipeline::DecodeAudioChunk(const Int64Tensor& code_chunk, int64_t context_frames) const {
+  std::unordered_map<std::string, Ort::Value> feed;
+  feed.emplace("audio_codes", tokenizer_decode_.MakeInt64Input(code_chunk));
+  std::vector<int64_t> context_value{context_frames};
+  feed.emplace("context_frames", tokenizer_decode_.MakeInt64Input({}, context_value));
+  auto outputs = tokenizer_decode_.RunIo(feed, {"audio_values", "lengths"}, {});
+  FloatTensor audio_values = tokenizer_decode_.CopyFloatTensor(outputs[0]);
+  Int64Tensor lengths = tokenizer_decode_.CopyInt64Tensor(outputs[1]);
+
+  int64_t reported = lengths.empty() ? static_cast<int64_t>(audio_values.size()) : lengths.values()[0];
+  if (reported > static_cast<int64_t>(audio_values.size())) {
+    throw std::runtime_error("tokenizer decode output is shorter than its reported length");
+  }
+  if (reported < static_cast<int64_t>(audio_values.size())) {
+    audio_values.values().resize(static_cast<size_t>(reported));
+    audio_values.shape() = {reported};
+  }
+  return audio_values;
 }
 
 std::vector<std::string> ClonePipeline::TalkerOutputNames() const {
