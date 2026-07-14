@@ -61,7 +61,9 @@ class FixedResidualSampler(nn.Module):
         probs = F.softmax(filtered, dim=-1)
         random_u = torch.rand_like(probs[:, :1])
         cdf = torch.cumsum(probs, dim=-1)
-        return torch.sum((cdf < random_u).to(torch.int64), dim=-1)
+        token = torch.sum((cdf < random_u).to(torch.int64), dim=-1)
+        max_token = token.new_full(token.shape, int(scores.shape[-1]) - 1)
+        return torch.minimum(token, max_token)
 
 
 class SubTalkerSample(nn.Module):

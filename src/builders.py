@@ -192,6 +192,7 @@ class Qwen3TTSPromptBuilder:
                 "ref_code codebook count mismatch: "
                 f"expected {self.talker_config['num_code_groups']}, got {ref_code.shape[-1]}"
             )
+        self._validate_ref_code_token_range(ref_code)
         cache_key = _array_cache_key(ref_code)
         cached = _cache_get(self._ref_code_embed_cache, cache_key)
         if cached is not None:
@@ -212,6 +213,25 @@ class Qwen3TTSPromptBuilder:
 
     def _dummy_ref_code(self) -> np.ndarray:
         return np.zeros((1, 1, int(self.talker_config["num_code_groups"])), dtype=np.int64)
+
+    def _validate_ref_code_token_range(self, ref_code: np.ndarray) -> None:
+        if ref_code.shape[1] == 0:
+            return
+        main_vocab_size = int(self.talker_config["vocab_size"])
+        residual_config = self.talker_config.get("code_predictor_config") or {}
+        residual_vocab_size = int(residual_config.get("vocab_size", 2048))
+        main_invalid = (ref_code[..., 0] < 0) | (ref_code[..., 0] >= main_vocab_size)
+        residual_invalid = (ref_code[..., 1:] < 0) | (ref_code[..., 1:] >= residual_vocab_size)
+        if not (np.any(main_invalid) or np.any(residual_invalid)):
+            return
+
+        bad_values = ref_code[main_invalid] if np.any(main_invalid) else ref_code[..., 1:][residual_invalid]
+        first_bad = int(np.asarray(bad_values).reshape(-1)[0])
+        raise ValueError(
+            "ref_code contains token ids outside codec embedding range: "
+            f"first_bad={first_bad}, main_vocab_size={main_vocab_size}, "
+            f"residual_vocab_size={residual_vocab_size}, ref_code_shape={tuple(ref_code.shape)}"
+        )
 
     def _validate_codec_embed_session(self) -> None:
         required_inputs = {"token_ids", "ref_code"}
