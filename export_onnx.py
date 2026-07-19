@@ -156,7 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         action=argparse.BooleanOptionalAction,
         help=(
-            "Use top-k sampling inside sub_talker_sample for residual/sub-talker codebooks."
+            "Use top-k sampling inside sub_talker_sample for residual/sub-talker codebooks. "
+            "Enabled by default; random values are explicit ONNX inputs so Python/C++ stay reproducible."
         ),
     )
     parser.add_argument(
@@ -170,14 +171,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.9,
         type=float,
         help="Temperature used only when --decode-residual-do-sample is set.",
-    )
-    parser.add_argument(
-        "--optimize-talker-core-batch1-shapes",
-        action="store_true",
-        help=(
-            "When exporting talker_core, patch Qwen3TTSTalkerAttention to fix "
-            "batch/head/hidden reshape dimensions for batch_size=1 while keeping seq_len dynamic."
-        ),
     )
     return parser
 
@@ -272,15 +265,24 @@ def export_selected(args: argparse.Namespace) -> dict[str, tuple[Path, ...]]:
     print(f"  decode_residual_do_sample: {args.decode_residual_do_sample}")
 
     if "tokenizer" in selected:
-        from export.tokenizer_export import export_tokenizer, verify_tokenizer_exports
+        from export.tokenizer_export import (
+            tokenizer_decoder_chunk_export,
+            tokenizer_encoder_export,
+            verify_tokenizer_exports,
+        )
 
         tokenizer_dtype = resolve_tokenizer_dtype(args.dtype, tokenizer_device)
         tokenizer = load_speech_tokenizer(args.model_path, tokenizer_dtype, tokenizer_device)
         tokenizer_dir = output_root / "tokenizer"
 
         print_header("Exporting tokenizer")
-        encoder_path, decoder_chunk_path = export_tokenizer(
-            tokenizer=tokenizer,
+        encoder_path = tokenizer_encoder_export(
+            tokenizer_model=tokenizer,
+            output_dir=tokenizer_dir,
+            model_dtype=tokenizer_dtype,
+        )
+        decoder_chunk_path = tokenizer_decoder_chunk_export(
+            tokenizer_model=tokenizer,
             output_dir=tokenizer_dir,
             model_dtype=tokenizer_dtype,
             trace_chunk_frames=args.tokenizer_chunk_frames,
@@ -352,7 +354,6 @@ def export_selected(args: argparse.Namespace) -> dict[str, tuple[Path, ...]]:
         talker_core_export(
             talker,
             output_dir=talker_dir,
-            optimize_batch1_shapes=args.optimize_talker_core_batch1_shapes,
         )
         exported["talker_core"] = (talker_core_path,)
 
@@ -363,7 +364,6 @@ def export_selected(args: argparse.Namespace) -> dict[str, tuple[Path, ...]]:
                 onnx_path=talker_core_path,
                 past_len=8,
                 seq_len=1,
-                optimize_batch1_shapes=args.optimize_talker_core_batch1_shapes,
             )
             print_header("Verifying talker_core zero-past prefill-shaped input")
             verify_onnx_talker_core(
@@ -371,7 +371,6 @@ def export_selected(args: argparse.Namespace) -> dict[str, tuple[Path, ...]]:
                 onnx_path=talker_core_path,
                 past_len=0,
                 seq_len=8,
-                optimize_batch1_shapes=args.optimize_talker_core_batch1_shapes,
             )
 
     if "speaker_encoder" in selected:

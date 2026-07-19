@@ -43,10 +43,6 @@ class ConditionedStreamingSession(StreamingSessionBase):
 class CustomQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
     prompt_builder_cls = CustomVoicePromptBuilder
 
-    def _preload_sessions(self) -> None:
-        self._preload_decode_sessions()
-        _ = self.tokenizer_decode_runner
-
     def supported_speakers(self) -> list[str]:
         return self.prompt_builder.supported_speakers()
 

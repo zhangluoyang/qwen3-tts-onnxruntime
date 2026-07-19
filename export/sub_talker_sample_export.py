@@ -49,19 +49,24 @@ class FixedResidualSampler(nn.Module):
         self.do_sample = bool(do_sample)
         self.filter_value = float(filter_value)
 
-    def forward(self, logits: torch.Tensor) -> torch.Tensor:
+    def forward(self, logits: torch.Tensor, random_u: torch.Tensor) -> torch.Tensor:
         scores = logits[:, -1, :].float()
+        random_u = random_u.to(dtype=scores.dtype).reshape(scores.shape[0], 1)
         if not self.do_sample:
-            return torch.topk(scores, k=1, dim=-1).indices.squeeze(-1)
+            greedy = torch.topk(scores, k=1, dim=-1).indices.squeeze(-1)
+            # 保持 residual_random_u 始终出现在 ONNX 输入中，允许同一套 runtime
+            # 也加载显式关闭 residual 采样的导出结果。
+            return greedy + (random_u[:, 0] * 0.0).to(torch.long)
 
         scores = scores / self.temperature
         k = min(self.top_k, scores.shape[-1])
         threshold = torch.topk(scores, k=k, dim=-1).values[:, -1:]
         filtered = torch.where(scores < threshold, scores.new_full((), self.filter_value), scores)
         probs = F.softmax(filtered, dim=-1)
-        random_u = torch.rand_like(probs[:, :1])
         cdf = torch.cumsum(probs, dim=-1)
-        token = torch.sum((cdf < random_u).to(torch.int64), dim=-1)
+        # 等价于 searchsorted(cdf, random_u, side="right")；使用 <= 可以在
+        # random_u 恰好为 0 时跳过概率为 0 的被过滤 token。
+        token = torch.sum((cdf <= random_u).to(torch.int64), dim=-1)
         max_token = token.new_full(token.shape, int(scores.shape[-1]) - 1)
         return torch.minimum(token, max_token)
 
@@ -115,8 +120,9 @@ class SubTalkerSample(nn.Module):
         self,
         logits: torch.Tensor,
         gen_step: int,
+        random_u: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        residual_token = self.residual_sampler(logits).reshape(logits.shape[0], 1)
+        residual_token = self.residual_sampler(logits, random_u).reshape(logits.shape[0], 1)
         residual_embed = self.residual_embeds[gen_step](residual_token)
         return residual_token, residual_embed
 
@@ -125,6 +131,7 @@ class SubTalkerSample(nn.Module):
         first_token: torch.Tensor,
         last_hidden: torch.Tensor,
         text_embed: torch.Tensor,
+        residual_random_u: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         first_token = first_token.to(torch.long).reshape(1, 1)
         main_embed = self.codec_embed(first_token)
@@ -134,7 +141,11 @@ class SubTalkerSample(nn.Module):
         frame_parts = [main_embed]
         for gen_step in range(self.num_code_groups - 1):
             logits = self._code_predictor_logits(context, gen_step)
-            residual_token, residual_embed = self._sample_and_embed_residual(logits, gen_step)
+            residual_token, residual_embed = self._sample_and_embed_residual(
+                logits,
+                gen_step,
+                residual_random_u[:, gen_step:gen_step + 1],
+            )
             residual_embed = residual_embed.to(context.dtype)
             token_columns.append(residual_token)
             frame_parts.append(residual_embed)
@@ -151,7 +162,7 @@ def _prepare_sub_talker_sample_inputs(
     talker: nn.Module,
     batch_size: int = 1,
     seed: int = SUB_TALKER_SAMPLE_SEED,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     talker = resolve_talker(talker)
     device = get_module_device(talker)
     dtype = get_module_dtype(talker)
@@ -174,12 +185,18 @@ def _prepare_sub_talker_sample_inputs(
         dtype=torch.float32,
         generator=generator,
     ).to(device=device, dtype=dtype)
-    return first_token, last_hidden, text_embed
+    residual_random_u = torch.rand(
+        batch_size,
+        int(talker.config.num_code_groups) - 1,
+        dtype=torch.float32,
+        generator=generator,
+    ).to(device=device)
+    return first_token, last_hidden, text_embed, residual_random_u
 
 
 def _sub_talker_sample_io_names() -> tuple[list[str], list[str]]:
     return (
-        ["first_token", "last_hidden", "text_embed"],
+        ["first_token", "last_hidden", "text_embed", "residual_random_u"],
         ["codebook_tokens", "frame_embed", "decode_embed"],
     )
 
@@ -189,6 +206,7 @@ def _sub_talker_sample_dynamic_axes() -> dict[str, dict[int, str]]:
         "first_token": {0: "batch"},
         "last_hidden": {0: "batch"},
         "text_embed": {0: "batch"},
+        "residual_random_u": {0: "batch"},
         "codebook_tokens": {0: "batch"},
         "frame_embed": {0: "batch"},
         "decode_embed": {0: "batch"},
@@ -366,6 +384,28 @@ def verify_onnx_sub_talker_sample(
                     raise AssertionError(f"ONNX sub_talker_sample output mismatch: {name}")
             elif not np.allclose(onnx_output, pytorch_output, atol=atol, rtol=rtol):
                 raise AssertionError(f"ONNX sub_talker_sample output mismatch: {name}")
+    else:
+        feed = _to_numpy_feed(input_names, inputs)
+        repeated = session.run(output_names, feed)
+        for name, first, second in zip(output_names, onnx_outputs, repeated):
+            if first.dtype.kind in "iu":
+                if not np.array_equal(first, second):
+                    raise AssertionError(f"sub_talker_sample is not reproducible for explicit random input: {name}")
+            elif not np.array_equal(first, second):
+                raise AssertionError(f"sub_talker_sample float output is not bitwise reproducible: {name}")
+
+        low_feed = dict(feed)
+        high_feed = dict(feed)
+        low_feed["residual_random_u"] = np.zeros_like(feed["residual_random_u"], dtype=np.float32)
+        high_feed["residual_random_u"] = np.full_like(
+            feed["residual_random_u"],
+            np.nextafter(np.float32(1.0), np.float32(0.0)),
+            dtype=np.float32,
+        )
+        low_tokens = session.run(["codebook_tokens"], low_feed)[0]
+        high_tokens = session.run(["codebook_tokens"], high_feed)[0]
+        if np.array_equal(low_tokens[:, 1:], high_tokens[:, 1:]):
+            raise AssertionError("explicit residual_random_u does not affect residual codec tokens")
 
     print(
         "onnx sub_talker_sample ok: "

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,10 +23,96 @@ from src.builders import (
     normalize_compute_dtype,
 )
 from src.sampling import apply_repetition_penalty, sample_token
+from src.tokenizer_decode_aux import (
+    TOKENIZER_DECODE_AUX_INPUT_NAMES,
+    build_tokenizer_decode_aux_inputs,
+)
 
 
 DEFAULT_PROMPT_PROVIDERS = ["CPUExecutionProvider"]
 DEFAULT_RUNTIME_PROVIDERS = ["CUDAExecutionProvider"]
+
+
+def _build_exact_talker_core_attention_mask(
+    attention_mask: np.ndarray,
+    cache_position: np.ndarray,
+    dtype: np.dtype,
+) -> np.ndarray:
+    """Convert a 2D padding mask into the exact 4D causal mask used by talker_core."""
+    attention_mask = np.asarray(attention_mask)
+    if attention_mask.ndim != 2:
+        raise ValueError(f"expected 2D attention_mask, got shape {attention_mask.shape}")
+
+    cache_position = np.asarray(cache_position, dtype=np.int64).reshape(-1)
+    batch_size, key_len = attention_mask.shape
+    query_len = int(cache_position.shape[0])
+    dtype = np.dtype(dtype)
+    if not np.issubdtype(dtype, np.floating):
+        raise TypeError(f"exact talker_core attention mask requires a floating dtype, got {dtype}")
+
+    mask = np.full((batch_size, 1, query_len, key_len), np.finfo(dtype).min, dtype=dtype)
+    key_positions = np.arange(key_len, dtype=np.int64).reshape(1, 1, 1, key_len)
+    query_positions = cache_position.reshape(1, 1, query_len, 1)
+    key_valid = attention_mask[:, None, None, :] != 0
+    if query_len == key_len:
+        query_valid = attention_mask[:, None, :, None] != 0
+    else:
+        query_valid = np.ones((batch_size, 1, query_len, 1), dtype=bool)
+    valid = key_valid & query_valid & (key_positions <= query_positions)
+    mask[valid] = 0
+    return np.ascontiguousarray(mask)
+
+
+def _env_truthy(name: str) -> bool:
+    return str(os.environ.get(name, "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _gpu_memory_line() -> str:
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return f"gpu_mem=unavailable({exc})"
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        return "gpu_mem=unavailable(no-gpu-lines)"
+    return "gpu_mem=[" + "; ".join(lines) + "]"
+
+
+def _memory_debug_enabled(*flags: bool) -> bool:
+    return any(bool(flag) for flag in flags) or _env_truthy("QWEN_TTS_DEBUG_MEMORY")
+
+
+def _print_stream_memory_debug(
+    label: str,
+    enabled: bool,
+    debug_context: dict[str, Any] | None = None,
+    kv_summary: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    if not enabled:
+        return
+    print(
+        "[stream-debug][mem] "
+        f"label={label} "
+        f"segment_index={None if debug_context is None else debug_context.get('segment_index')} "
+        f"segment_source={None if debug_context is None else debug_context.get('segment_source')} "
+        f"segment_text={None if debug_context is None else debug_context.get('segment_text')!r} "
+        f"step_in_segment={None if debug_context is None else debug_context.get('step_in_segment')} "
+        f"global_frame={None if debug_context is None else debug_context.get('global_frame')} "
+        f"kv_cache={kv_summary or {}} "
+        f"{_gpu_memory_line()} "
+        f"extra={extra or {}}",
+        flush=True,
+    )
 
 
 @dataclass
@@ -156,79 +244,49 @@ class Qwen3TTSOnnxModelBase:
         onnx_dir: str | Path = DEFAULT_ONNX_DIR,
         providers: Optional[list[str]] = None,
         prompt_providers: Optional[list[str]] = None,
-        prefill_providers: Optional[list[str]] = None,
         dtype: np.dtype | str = np.float32,
-        prefill_use_iobinding: Optional[bool] = True,
-        decode_providers: Optional[list[str]] = None,
-        decode_use_iobinding: Optional[bool] = True,
-        tokenizer_decode_providers: Optional[list[str]] = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.onnx_dir = Path(onnx_dir)
         self.providers = list(providers) if providers is not None else list(DEFAULT_RUNTIME_PROVIDERS)
         self.prompt_providers = list(prompt_providers) if prompt_providers is not None else list(DEFAULT_PROMPT_PROVIDERS)
-        self.prefill_providers = list(prefill_providers) if prefill_providers is not None else list(self.providers)
-        self.decode_providers = list(decode_providers) if decode_providers is not None else list(self.providers)
-        self.tokenizer_decode_providers = (
-            list(tokenizer_decode_providers) if tokenizer_decode_providers is not None else list(self.providers)
-        )
         self.dtype = normalize_compute_dtype(dtype)
-        self.prefill_use_iobinding = prefill_use_iobinding
         self.talker_core_onnx_path = self.onnx_dir / "talker" / "talker_core.onnx"
         self.sub_talker_sample_onnx_path = self.onnx_dir / "decode" / "sub_talker_sample.onnx"
-        self.decode_use_iobinding = decode_use_iobinding
         self.tokenizer_decode_chunk_frames = 300
         self.tokenizer_decode_context_frames = 25
-        self._talker_core_runner: Optional[OnnxSessionRunner] = None
-        self._sub_talker_sample_runner: Optional[OnnxSessionRunner] = None
-        self._tokenizer_decode_runner: Optional[OnnxSessionRunner] = None
         self._talker_core_output_names: list[str] | None = None
         self._talker_core_kv_output_names: tuple[tuple[str, str], ...] | None = None
-        self._decode_attention_mask_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._decode_exact_attention_mask_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._tokenizer_decode_aux_input_cache: dict[int, dict[str, Any]] = {}
         self._decode_cache_position_cache: dict[int, np.ndarray] = {}
         self._suppressed_main_codec_tokens_cache: dict[int, np.ndarray] = {}
         self.audio_sample_rate, self.decode_upsample_rate = self._load_tokenizer_audio_config()
 
         self.prompt_builder = self._make_prompt_builder()
-        _ = self.talker_core_runner
+        self.talker_core_max_cache_position = self._load_talker_core_max_cache_position()
+        self.talker_core_runner = OnnxSessionRunner(
+            self.talker_core_onnx_path,
+            providers=self.providers,
+            name="talker_core",
+            use_iobinding=True,
+        )
         self._validate_talker_core_session()
-        self._preload_sessions()
-
-    @property
-    def talker_core_runner(self) -> OnnxSessionRunner:
-        if self._talker_core_runner is None:
-            self._talker_core_runner = OnnxSessionRunner(
-                self.talker_core_onnx_path,
-                providers=self.prefill_providers,
-                name="talker_core",
-                use_iobinding=self.prefill_use_iobinding,
-            )
-        return self._talker_core_runner
-
-    @property
-    def sub_talker_sample_runner(self) -> OnnxSessionRunner:
-        if self._sub_talker_sample_runner is None:
-            self._sub_talker_sample_runner = OnnxSessionRunner(
-                self.sub_talker_sample_onnx_path,
-                providers=self.decode_providers,
-                name="sub_talker_sample",
-                use_iobinding=self.decode_use_iobinding,
-                log_severity_level=None,
-            )
-            self._validate_sub_talker_sample_session()
-        return self._sub_talker_sample_runner
-
-    @property
-    def tokenizer_decode_runner(self) -> OnnxSessionRunner:
-        if self._tokenizer_decode_runner is None:
-            self._tokenizer_decode_runner = OnnxSessionRunner(
-                self._tokenizer_decode_path(),
-                providers=self.tokenizer_decode_providers,
-                name="tokenizer_decode",
-                use_iobinding=True,
-            )
-            self._validate_tokenizer_decode_session()
-        return self._tokenizer_decode_runner
+        self.sub_talker_sample_runner = OnnxSessionRunner(
+            self.sub_talker_sample_onnx_path,
+            providers=self.providers,
+            name="sub_talker_sample",
+            use_iobinding=True,
+            log_severity_level=None,
+        )
+        self._validate_sub_talker_sample_session()
+        self.tokenizer_decode_runner = OnnxSessionRunner(
+            self._tokenizer_decode_path(),
+            providers=self.providers,
+            name="tokenizer_decode",
+            use_iobinding=True,
+        )
+        self._validate_tokenizer_decode_session()
 
     def _tokenizer_decode_path(self) -> Path:
         return self.onnx_dir / "tokenizer" / "tokenizer12hz_decode_chunk.onnx"
@@ -243,17 +301,14 @@ class Qwen3TTSOnnxModelBase:
             dtype=self.dtype,
         )
 
-    def _preload_sessions(self) -> None:
-        """Load mode-specific ONNX sessions during model construction."""
-
-    def _preload_decode_sessions(self) -> None:
-        _ = self.sub_talker_sample_runner
-        _ = self.talker_core_runner
-
     def _validate_talker_core_session(self) -> None:
         runner = self.talker_core_runner
-        required_inputs = {"inputs_embeds", "attention_mask", "cache_position", "past_key_0", "past_value_0"}
-        required_outputs = {"logits", "last_hidden", "new_past_key_0", "new_past_value_0"}
+        num_layers = int(self.prompt_builder.talker_config["num_hidden_layers"])
+        required_inputs = {"inputs_embeds", "attention_mask", "cache_position"}
+        required_outputs = {"logits", "last_hidden"}
+        for layer_id in range(num_layers):
+            required_inputs.update({f"past_key_{layer_id}", f"past_value_{layer_id}"})
+            required_outputs.update({f"new_past_key_{layer_id}", f"new_past_value_{layer_id}"})
         missing_inputs = sorted(required_inputs - set(runner.input_names))
         missing_outputs = sorted(required_outputs - set(runner.output_names))
         if missing_inputs or missing_outputs:
@@ -263,17 +318,25 @@ class Qwen3TTSOnnxModelBase:
                 f"missing_inputs={missing_inputs}, missing_outputs={missing_outputs}, "
                 f"path={runner.path}"
             )
+        attention_mask_meta = runner.input_metas.get("attention_mask")
+        attention_mask_shape = getattr(attention_mask_meta, "shape", None) if attention_mask_meta is not None else None
+        if attention_mask_shape is None or len(tuple(attention_mask_shape)) != 4:
+            raise ValueError(
+                "talker_core.onnx must be the optimized exact-mask version with "
+                "attention_mask shape [batch, 1, seq_len, full_len]. "
+                f"got shape={attention_mask_shape}, path={runner.path}"
+            )
         self._validate_runner_input_dtype(runner, "inputs_embeds")
 
     def _validate_sub_talker_sample_session(self) -> None:
         runner = self.sub_talker_sample_runner
-        required_inputs = {"first_token", "last_hidden", "text_embed"}
+        required_inputs = {"first_token", "last_hidden", "text_embed", "residual_random_u"}
         required_outputs = {"codebook_tokens", "frame_embed", "decode_embed"}
         missing_inputs = sorted(required_inputs - set(runner.input_names))
         missing_outputs = sorted(required_outputs - set(runner.output_names))
         if missing_inputs or missing_outputs:
             raise ValueError(
-                "sub_talker_sample.onnx must accept first_token/last_hidden/text_embed "
+                "sub_talker_sample.onnx must accept first_token/last_hidden/text_embed/residual_random_u "
                 "and return codebook_tokens/frame_embed/decode_embed. "
                 f"missing_inputs={missing_inputs}, missing_outputs={missing_outputs}, "
                 f"path={runner.path}"
@@ -294,7 +357,7 @@ class Qwen3TTSOnnxModelBase:
             )
 
     def _validate_tokenizer_decode_session(self) -> None:
-        required_inputs = {"audio_codes", "context_frames"}
+        required_inputs = {"audio_codes", "context_frames", *TOKENIZER_DECODE_AUX_INPUT_NAMES}
         required_outputs = {"audio_values", "lengths"}
         runner = self.tokenizer_decode_runner
         missing_inputs = sorted(required_inputs - set(runner.input_names))
@@ -307,6 +370,37 @@ class Qwen3TTSOnnxModelBase:
                 f"path={runner.path}"
             )
 
+    def _tokenizer_decode_aux_inputs(self, codes_length: int) -> dict[str, Any]:
+        runner = self.tokenizer_decode_runner
+        codes_length = int(codes_length)
+        cached = self._tokenizer_decode_aux_input_cache.get(codes_length)
+        if cached is not None:
+            return cached
+
+        mask_meta = runner.input_metas["attention_mask"]
+        input_dtype = ORT_INPUT_DTYPES.get(mask_meta.type)
+        if input_dtype is None:
+            raise TypeError(
+                f"unsupported tokenizer attention_mask dtype: {mask_meta.type}"
+            )
+        aux = build_tokenizer_decode_aux_inputs(codes_length, dtype=input_dtype)
+        if runner.output_device == "cuda" and runner.use_iobinding:
+            aux = {
+                name: runner.to_device_ortvalue(
+                    value,
+                    device="cuda",
+                    device_id=runner.output_device_id,
+                )
+                for name, value in aux.items()
+            }
+        # Normal chunks use only a couple of lengths. Bound the cache so many
+        # different final partial chunks cannot accumulate GPU memory forever.
+        while len(self._tokenizer_decode_aux_input_cache) >= 8:
+            oldest_length = next(iter(self._tokenizer_decode_aux_input_cache))
+            del self._tokenizer_decode_aux_input_cache[oldest_length]
+        self._tokenizer_decode_aux_input_cache[codes_length] = aux
+        return aux
+
     def _load_tokenizer_audio_config(self) -> tuple[int, int]:
         config_path = self.model_path / "speech_tokenizer" / "config.json"
         if not config_path.exists():
@@ -314,6 +408,15 @@ class Qwen3TTSOnnxModelBase:
         with config_path.open("r", encoding="utf-8") as f:
             config = json.load(f)
         return int(config.get("output_sample_rate", 24000)), int(config.get("decode_upsample_rate", 1920))
+
+    def _load_talker_core_max_cache_position(self) -> int | None:
+        override = os.environ.get("QWEN_TTS_ONNX_MAX_CACHE_POSITION")
+        if override:
+            return int(override)
+        if self.prompt_builder is None:
+            return None
+        value = self.prompt_builder.talker_config.get("max_position_embeddings")
+        return None if value is None else int(value)
 
     def run_prefill(
         self,
@@ -329,7 +432,7 @@ class Qwen3TTSOnnxModelBase:
         outputs = runner.run(
             output_names=output_names,
             feed=feed,
-            use_iobinding=self.prefill_use_iobinding,
+            use_iobinding=runner.use_iobinding,
             copy_outputs_to_cpu=not runner.use_iobinding,
         )
         if timing is not None:
@@ -349,7 +452,7 @@ class Qwen3TTSOnnxModelBase:
             raw_outputs={},
             metadata={
                 "prefill_output_names": output_names,
-                "prefill_use_iobinding": bool(runner.use_iobinding),
+                "talker_core_use_iobinding": bool(runner.use_iobinding),
                 "prompt_metadata": dict(prompt.metadata),
                 "split_talker": True,
             },
@@ -455,20 +558,72 @@ class Qwen3TTSOnnxModelBase:
             flush=True,
         )
 
+    def _print_decode_error_context(
+        self,
+        stage: str,
+        exc: Exception,
+        feed: dict[str, Any],
+        debug_context: dict[str, Any] | None,
+        *,
+        generation_step: int,
+        first_token: int | np.ndarray,
+        past_key_values: tuple[tuple[Any, Any], ...] | None = None,
+    ) -> None:
+        cache_position = feed.get("cache_position")
+        past_len = None
+        if past_key_values is not None:
+            try:
+                past_len = self._past_kv_length(past_key_values)
+            except Exception as past_exc:  # noqa: BLE001 - diagnostic path only.
+                past_len = f"unavailable({past_exc})"
+        print(
+            "[tts-decode-error] "
+            f"stage={stage} "
+            f"error={exc!r} "
+            f"segment_index={None if debug_context is None else debug_context.get('segment_index')} "
+            f"segment_source={None if debug_context is None else debug_context.get('segment_source')} "
+            f"segment_text={None if debug_context is None else debug_context.get('segment_text')!r} "
+            f"step_in_segment={None if debug_context is None else debug_context.get('step_in_segment')} "
+            f"global_frame={None if debug_context is None else debug_context.get('global_frame')} "
+            f"generation_step={int(generation_step)} "
+            f"first_token={np.asarray(first_token).reshape(-1).tolist()} "
+            f"past_len={past_len} "
+            f"cache_position={None if cache_position is None else self._debug_value_summary(cache_position)} "
+            f"feed={self._debug_feed_summary(feed)}",
+            flush=True,
+        )
+
     def _make_talker_core_prefill_feed(self, prompt: PromptInputs) -> dict[str, Any]:
         feed = prompt.to_prefill_feed()
         inputs_embeds = np.asarray(feed["inputs_embeds"], dtype=self.dtype)
         batch_size = int(inputs_embeds.shape[0])
         seq_len = int(inputs_embeds.shape[1])
+        attention_mask = np.ascontiguousarray(feed["attention_mask"])
+        cache_position = np.arange(seq_len, dtype=np.int64)
+        attention_mask = _build_exact_talker_core_attention_mask(
+            attention_mask=attention_mask,
+            cache_position=cache_position,
+            dtype=self._talker_core_attention_mask_dtype(),
+        )
         core_feed: dict[str, Any] = {
             "inputs_embeds": np.ascontiguousarray(inputs_embeds),
-            "attention_mask": np.ascontiguousarray(feed["attention_mask"]),
-            "cache_position": np.arange(seq_len, dtype=np.int64),
+            "attention_mask": attention_mask,
+            "cache_position": cache_position,
         }
         for layer_id, (key, value) in enumerate(self._empty_past_key_values(batch_size=batch_size)):
             core_feed[f"past_key_{layer_id}"] = key
             core_feed[f"past_value_{layer_id}"] = value
         return core_feed
+
+    def _talker_core_attention_mask_dtype(self) -> np.dtype:
+        attention_mask_meta = self.talker_core_runner.input_metas.get("attention_mask")
+        dtype = ORT_INPUT_DTYPES.get(attention_mask_meta.type) if attention_mask_meta is not None else None
+        if dtype is None:
+            raise TypeError(
+                "talker_core.attention_mask has an unsupported ONNX dtype: "
+                f"{None if attention_mask_meta is None else attention_mask_meta.type}"
+            )
+        return np.dtype(dtype)
 
     def text_embed_for_decode_step(self, prompt: PromptInputs, generation_step: int) -> np.ndarray:
         generation_step = int(generation_step)
@@ -487,6 +642,7 @@ class Qwen3TTSOnnxModelBase:
         past_key_values: tuple[tuple[Any, Any], ...],
         text_embed: np.ndarray,
         generation_step: int,
+        rng: np.random.Generator,
         return_frame_embed: bool = False,
         timing: GenerationTimer | None = None,
         debug_context: dict[str, Any] | None = None,
@@ -497,6 +653,7 @@ class Qwen3TTSOnnxModelBase:
             past_key_values=past_key_values,
             text_embed=text_embed,
             generation_step=generation_step,
+            rng=rng,
             return_frame_embed=return_frame_embed,
             timing=timing,
             debug_context=debug_context,
@@ -509,6 +666,7 @@ class Qwen3TTSOnnxModelBase:
         past_key_values: tuple[tuple[Any, Any], ...],
         text_embed: np.ndarray,
         generation_step: int,
+        rng: np.random.Generator,
         return_frame_embed: bool = False,
         timing: GenerationTimer | None = None,
         debug_context: dict[str, Any] | None = None,
@@ -521,15 +679,31 @@ class Qwen3TTSOnnxModelBase:
             first_token=first_token,
             last_hidden=last_hidden,
             text_embed=text_embed,
+            residual_random_u=np.asarray(
+                rng.random((self._value_shape(last_hidden)[0], self._num_code_groups() - 1)),
+                dtype=np.float32,
+            ),
         )
         self._print_stream_debug_feed("sub_talker_sample", sample_feed, debug_context)
         start = time.perf_counter()
-        sample_outputs = sample_runner.run(
-            output_names=sample_output_names,
-            feed=sample_feed,
-            use_iobinding=self.decode_use_iobinding,
-            copy_outputs_to_cpu=not sample_runner.use_iobinding,
-        )
+        try:
+            sample_outputs = sample_runner.run(
+                output_names=sample_output_names,
+                feed=sample_feed,
+                use_iobinding=sample_runner.use_iobinding,
+                copy_outputs_to_cpu=not sample_runner.use_iobinding,
+            )
+        except Exception as exc:
+            self._print_decode_error_context(
+                "sub_talker_sample",
+                exc,
+                sample_feed,
+                debug_context,
+                generation_step=generation_step,
+                first_token=first_token,
+                past_key_values=past_key_values,
+            )
+            raise
         if timing is not None:
             timing.add("sub_talker_sample", time.perf_counter() - start)
         sample_raw = {
@@ -545,12 +719,24 @@ class Qwen3TTSOnnxModelBase:
         )
         self._print_stream_debug_feed("talker_core_decode", core_feed, debug_context)
         start = time.perf_counter()
-        core_outputs = core_runner.run(
-            output_names=core_output_names,
-            feed=core_feed,
-            use_iobinding=self.decode_use_iobinding,
-            copy_outputs_to_cpu=not core_runner.use_iobinding,
-        )
+        try:
+            core_outputs = core_runner.run(
+                output_names=core_output_names,
+                feed=core_feed,
+                use_iobinding=core_runner.use_iobinding,
+                copy_outputs_to_cpu=not core_runner.use_iobinding,
+            )
+        except Exception as exc:
+            self._print_decode_error_context(
+                "talker_core_decode",
+                exc,
+                core_feed,
+                debug_context,
+                generation_step=generation_step,
+                first_token=first_token,
+                past_key_values=past_key_values,
+            )
+            raise
         if timing is not None:
             timing.add("talker_core_decode", time.perf_counter() - start)
         core_raw = {
@@ -577,7 +763,7 @@ class Qwen3TTSOnnxModelBase:
             metadata={
                 "sample_output_names": sample_output_names,
                 "core_output_names": core_output_names,
-                "decode_use_iobinding": bool(sample_runner.use_iobinding and core_runner.use_iobinding),
+                "use_iobinding": bool(sample_runner.use_iobinding and core_runner.use_iobinding),
                 "generation_step": int(generation_step),
                 "split_talker": True,
             },
@@ -598,7 +784,7 @@ class Qwen3TTSOnnxModelBase:
                 decode_embed=decode_embed,
                 past_key_values=past_key_values,
             ),
-            use_iobinding=self.decode_use_iobinding,
+            use_iobinding=core_runner.use_iobinding,
             copy_outputs_to_cpu=not core_runner.use_iobinding,
         )
         if timing is not None:
@@ -615,6 +801,7 @@ class Qwen3TTSOnnxModelBase:
         first_token: int | np.ndarray,
         last_hidden: Any,
         text_embed: np.ndarray,
+        rng: np.random.Generator,
         timing: GenerationTimer | None = None,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         sample_runner = self.sub_talker_sample_runner
@@ -626,8 +813,12 @@ class Qwen3TTSOnnxModelBase:
                 first_token=first_token,
                 last_hidden=last_hidden,
                 text_embed=text_embed,
+                residual_random_u=np.asarray(
+                    rng.random((self._value_shape(last_hidden)[0], self._num_code_groups() - 1)),
+                    dtype=np.float32,
+                ),
             ),
-            use_iobinding=self.decode_use_iobinding,
+            use_iobinding=sample_runner.use_iobinding,
             copy_outputs_to_cpu=True,
         )
         if timing is not None:
@@ -648,9 +839,11 @@ class Qwen3TTSOnnxModelBase:
         prefill: TalkerPrefillOutputs,
         first_token: int | np.ndarray,
         generation_step: int = 0,
+        rng: np.random.Generator | None = None,
         return_frame_embed: bool = False,
         timing: GenerationTimer | None = None,
     ) -> FrameDecodeStepOutputs:
+        rng = self._resolve_rng(rng=rng, seed=None)
         text_embed = self.text_embed_for_decode_step(prefill.prompt, generation_step)
         return self.run_frame_decode_step(
             first_token=first_token,
@@ -658,6 +851,7 @@ class Qwen3TTSOnnxModelBase:
             past_key_values=prefill.past_key_values,
             text_embed=text_embed,
             generation_step=generation_step,
+            rng=rng,
             return_frame_embed=return_frame_embed,
             timing=timing,
         )
@@ -668,9 +862,11 @@ class Qwen3TTSOnnxModelBase:
         prompt: PromptInputs,
         first_token: int | np.ndarray,
         generation_step: int,
+        rng: np.random.Generator | None = None,
         return_frame_embed: bool = False,
         timing: GenerationTimer | None = None,
     ) -> FrameDecodeStepOutputs:
+        rng = self._resolve_rng(rng=rng, seed=None)
         text_embed = self.text_embed_for_decode_step(prompt, generation_step)
         return self.run_frame_decode_step(
             first_token=first_token,
@@ -678,6 +874,7 @@ class Qwen3TTSOnnxModelBase:
             past_key_values=previous.past_key_values,
             text_embed=text_embed,
             generation_step=generation_step,
+            rng=rng,
             return_frame_embed=return_frame_embed,
             timing=timing,
         )
@@ -705,6 +902,27 @@ class Qwen3TTSOnnxModelBase:
         prefill = self.run_prefill(prompt, timing=timing)
         if timing is not None:
             timing.add("prefill", time.perf_counter() - start)
+        requested_max_new_tokens = int(max_new_tokens)
+        prefill_past_len = self._past_kv_length(prefill.past_key_values)
+        if str(os.environ.get("QWEN_TTS_DEBUG_LENGTHS", "")).lower() in {"1", "true", "yes", "on"}:
+            debug_info = dict(prompt.metadata.get("debug_tts_segment") or {})
+            requested_max_codec_frames = max(int(requested_max_new_tokens) - 1, 1)
+            print(
+                "[tts-length] "
+                f"segment_index={debug_info.get('segment_index')} "
+                f"segment_source={debug_info.get('segment_source')} "
+                f"segment_chars={debug_info.get('segment_chars')} "
+                f"segment_preview={debug_info.get('segment_preview')!r} "
+                f"inputs_embeds_len={int(prompt.inputs_embeds.shape[1])} "
+                f"attention_mask_len={int(prompt.attention_mask.shape[1])} "
+                f"trailing_text_hidden_len={int(prompt.trailing_text_hidden.shape[1])} "
+                f"prefill_past_len={int(prefill_past_len)} "
+                f"requested_max_new_tokens={requested_max_new_tokens} "
+                f"requested_max_codec_frames={int(requested_max_codec_frames)} "
+                f"predicted_last_cache_position={int(prefill_past_len + requested_max_codec_frames - 1)} "
+                f"max_cache_position={int(self.talker_core_max_cache_position)}",
+                flush=True,
+            )
         generated = self._generate_code_frames(
             prefill=prefill,
             max_new_tokens=max_new_tokens,
@@ -743,6 +961,7 @@ class Qwen3TTSOnnxModelBase:
         seed: int | None = None,
         return_frame_embed: bool = False,
         timing: GenerationTimer | None = None,
+        release_runtime_state: bool = False,
     ):
         # 固定完整 prompt 的“伪流式”codec 生成入口。
         # 这里文本已经全部在 prompt 里了，只是把自回归生成的 codec frame
@@ -766,6 +985,7 @@ class Qwen3TTSOnnxModelBase:
             return_frame_embed=return_frame_embed,
             chunk_frames=chunk_frames,
             timing=timing,
+            release_runtime_state=release_runtime_state,
         )
 
     def decode_codes_to_audio(
@@ -777,6 +997,7 @@ class Qwen3TTSOnnxModelBase:
         code_generation: CodeGenerationOutputs | None = None,
         metadata: dict[str, Any] | None = None,
         timing: GenerationTimer | None = None,
+        left_context_frames: int | None = None,
     ) -> AudioGenerationOutputs:
         audio_codes = self._prepare_audio_codes(codes)
         context_frames = int(context_frames)
@@ -795,6 +1016,7 @@ class Qwen3TTSOnnxModelBase:
             code_generation=code_generation,
             metadata=metadata,
             timing=timing,
+            left_context_frames=left_context_frames,
         )
 
     def _decode_code_chunk_to_audio(
@@ -822,12 +1044,14 @@ class Qwen3TTSOnnxModelBase:
             )
 
         start = time.perf_counter()
+        feed: dict[str, Any] = {
+            "audio_codes": audio_codes,
+            "context_frames": np.array(context_frames, dtype=np.int64),
+        }
+        feed.update(self._tokenizer_decode_aux_inputs(audio_codes.shape[1]))
         outputs = self.tokenizer_decode_runner.run(
             output_names=["audio_values", "lengths"],
-            feed={
-                "audio_codes": audio_codes,
-                "context_frames": np.array(context_frames, dtype=np.int64),
-            },
+            feed=feed,
             use_iobinding=self.tokenizer_decode_runner.use_iobinding,
         )
         if timing is not None:
@@ -874,6 +1098,7 @@ class Qwen3TTSOnnxModelBase:
         code_generation: CodeGenerationOutputs | None = None,
         metadata: dict[str, Any] | None = None,
         timing: GenerationTimer | None = None,
+        left_context_frames: int | None = None,
     ) -> AudioGenerationOutputs:
         # 非 streaming API 最终也走分块 decode，避免一次把很长的 codec 序列喂给
         # tokenizer decoder。这里的分块是“音频解码分块”，不是文本 delta 流式。
@@ -888,6 +1113,14 @@ class Qwen3TTSOnnxModelBase:
                 metadata=metadata,
             )
 
+        resolved_left_context_frames = (
+            int(self.tokenizer_decode_context_frames)
+            if left_context_frames is None
+            else int(left_context_frames)
+        )
+        if resolved_left_context_frames < 0:
+            raise ValueError("left_context_frames must be non-negative")
+
         chunks: list[np.ndarray] = []
         start_frame = int(context_frames)
         total_frames = int(audio_codes.shape[1])
@@ -895,7 +1128,7 @@ class Qwen3TTSOnnxModelBase:
             end_frame = min(start_frame + int(self.tokenizer_decode_chunk_frames), total_frames)
             # 每块额外带一点左上下文，让 vocoder/tokenizer decoder 在块边界更平滑。
             # 后面只取 decoded.audio 的尾部 expected_samples，把上下文对应的音频裁掉。
-            left_context = min(int(self.tokenizer_decode_context_frames), start_frame)
+            left_context = min(resolved_left_context_frames, start_frame)
             input_start = start_frame - left_context
             code_chunk = audio_codes[:, input_start:end_frame, :]
             decoded = self._decode_code_chunk_to_audio(
@@ -945,7 +1178,7 @@ class Qwen3TTSOnnxModelBase:
                 "tokenizer_decode_path": str(self.tokenizer_decode_runner.path),
                 "decode_upsample_rate": int(self.decode_upsample_rate),
                 "chunk_frames": int(self.tokenizer_decode_chunk_frames),
-                "left_context_frames": int(self.tokenizer_decode_context_frames),
+                "left_context_frames": int(resolved_left_context_frames),
                 "num_audio_chunks": len(chunks),
                 **(metadata or {}),
             },
@@ -1011,7 +1244,7 @@ class Qwen3TTSOnnxModelBase:
             timing.add("code_generation", time.perf_counter() - start)
         # Audio decode only needs the prompt metadata/ref codes and generated codec ids.
         # Drop talker KV/hidden OrtValue references before running tokenizer decode so
-        # complete-prompt segment generation does not keep old GPU outputs alive.
+        # complete-prompt segment generation does not keep previous GPU outputs alive.
         self._release_code_generation_runtime(generation)
         start = time.perf_counter()
         audio = self.decode_generation_to_audio(generation, timing=timing)
@@ -1033,12 +1266,16 @@ class Qwen3TTSOnnxModelBase:
         eos_token_id: int | None = None,
         rng: np.random.Generator | None = None,
         seed: int | None = None,
+        left_context_frames: int | None = None,
     ):
         # 完整 prompt 的音频分块入口：先分块生成 codec，再把“尚未解码过”的新增
         # codec frame 解成音频块。注意这不是文本增量流式，文本在进入本函数前已经完整。
+        if left_context_frames is not None and int(left_context_frames) < 0:
+            raise ValueError("left_context_frames must be non-negative")
         generated_so_far = np.zeros((1, 0, self._num_code_groups()), dtype=np.int64)
         previous_generated_frames = 0
-        for code_chunk in self.iter_code_chunks_from_prompt(
+        last_code_chunk: CodeGenerationOutputs | None = None
+        code_chunks = self.iter_code_chunks_from_prompt(
             prompt=prompt,
             max_new_tokens=max_new_tokens,
             chunk_frames=chunk_frames,
@@ -1051,32 +1288,47 @@ class Qwen3TTSOnnxModelBase:
             eos_token_id=eos_token_id,
             rng=rng,
             seed=seed,
-        ):
-            if code_chunk.codes.shape[1] > 0:
-                generated_so_far = np.concatenate([generated_so_far, code_chunk.codes], axis=1)
+            release_runtime_state=True,
+        )
+        try:
+            for code_chunk in code_chunks:
+                last_code_chunk = code_chunk
+                if code_chunk.codes.shape[1] > 0:
+                    generated_so_far = np.concatenate([generated_so_far, code_chunk.codes], axis=1)
 
-            audio_codes, reference_context_frames = self._codes_for_audio_decode(
-                generated_codes=generated_so_far,
-                prompt=prompt,
-            )
-            # reference_context_frames 是参考音频/ref_code 的上下文长度；
-            # previous_generated_frames 是前面已经吐给用户的生成帧。
-            # 两者相加后，decode_codes_to_audio 只会返回这次新增 code_chunk 对应的音频。
-            context_frames = reference_context_frames + previous_generated_frames
-            audio = self.decode_codes_to_audio(
-                codes=audio_codes,
-                context_frames=context_frames,
-                stopped=code_chunk.stopped,
-                stop_reason=code_chunk.stop_reason,
-                code_generation=code_chunk,
-                metadata={
-                    "chunk_code_frames": int(code_chunk.codes.shape[1]),
-                    "generated_frames_total": int(generated_so_far.shape[1]),
-                    "reference_context_frames": int(reference_context_frames),
-                },
-            )
-            previous_generated_frames = int(generated_so_far.shape[1])
-            yield audio
+                audio_codes, reference_context_frames = self._codes_for_audio_decode(
+                    generated_codes=generated_so_far,
+                    prompt=prompt,
+                )
+                # reference_context_frames 是参考音频/ref_code 的上下文长度；
+                # previous_generated_frames 是前面已经吐给用户的生成帧。
+                # 两者相加后，decode_codes_to_audio 只会返回这次新增 code_chunk 对应的音频。
+                context_frames = reference_context_frames + previous_generated_frames
+                audio = self.decode_codes_to_audio(
+                    codes=audio_codes,
+                    context_frames=context_frames,
+                    stopped=code_chunk.stopped,
+                    stop_reason=code_chunk.stop_reason,
+                    code_generation=code_chunk,
+                    metadata={
+                        "chunk_code_frames": int(code_chunk.codes.shape[1]),
+                        "generated_frames_total": int(generated_so_far.shape[1]),
+                        "reference_context_frames": int(reference_context_frames),
+                        "left_context_frames": (
+                            int(self.tokenizer_decode_context_frames)
+                            if left_context_frames is None
+                            else int(left_context_frames)
+                        ),
+                    },
+                    left_context_frames=left_context_frames,
+                )
+                previous_generated_frames = int(generated_so_far.shape[1])
+                yield audio
+        finally:
+            close = getattr(code_chunks, "close", None)
+            if close is not None:
+                close()
+            self._release_code_generation_runtime(last_code_chunk)
 
     def _generate_code_frames(
         self,
@@ -1150,6 +1402,7 @@ class Qwen3TTSOnnxModelBase:
                     prefill=prefill,
                     first_token=first_token,
                     generation_step=generation_step,
+                    rng=rng,
                     return_frame_embed=return_frame_embed,
                     timing=timing,
                 )
@@ -1162,6 +1415,7 @@ class Qwen3TTSOnnxModelBase:
                     prompt=prefill.prompt, 
                     first_token=first_token,
                     generation_step=generation_step,
+                    rng=rng,
                     return_frame_embed=return_frame_embed,
                     timing=timing,
                 )
@@ -1422,6 +1676,7 @@ class Qwen3TTSOnnxModelBase:
         first_token: int | np.ndarray,
         last_hidden: Any,
         text_embed: np.ndarray,
+        residual_random_u: np.ndarray,
     ) -> dict[str, Any]:
         first_token_array = np.asarray(first_token, dtype=np.int64).reshape(-1)
         last_hidden_shape = self._value_shape(last_hidden)
@@ -1435,10 +1690,17 @@ class Qwen3TTSOnnxModelBase:
             first_token_array = np.full((batch_size,), int(first_token_array[0]), dtype=np.int64)
         if first_token_array.shape[0] != batch_size:
             raise ValueError(f"first_token batch mismatch: got {first_token_array.shape[0]}, expected {batch_size}")
+        residual_random_u = np.asarray(residual_random_u, dtype=np.float32)
+        expected_random_shape = (batch_size, self._num_code_groups() - 1)
+        if residual_random_u.shape != expected_random_shape:
+            raise ValueError(
+                f"residual_random_u must have shape {expected_random_shape}, got {residual_random_u.shape}"
+            )
         return {
             "first_token": np.ascontiguousarray(first_token_array),
             "last_hidden": last_hidden,
             "text_embed": np.ascontiguousarray(np.asarray(text_embed, dtype=self.dtype)),
+            "residual_random_u": np.ascontiguousarray(residual_random_u),
         }
 
     def _make_talker_core_decode_feed(
@@ -1456,7 +1718,7 @@ class Qwen3TTSOnnxModelBase:
         past_len = self._past_kv_length(past_key_values)
         feed: dict[str, Any] = {
             "inputs_embeds": decode_embed,
-            "attention_mask": self._decode_attention_mask(batch_size=batch_size, past_len=past_len),
+            "attention_mask": self._decode_exact_attention_mask(batch_size=batch_size, past_len=past_len),
             "cache_position": self._decode_cache_position(past_len),
         }
         for layer_id, (key, value) in enumerate(past_key_values):
@@ -1464,12 +1726,16 @@ class Qwen3TTSOnnxModelBase:
             feed[f"past_value_{layer_id}"] = value
         return feed
 
-    def _decode_attention_mask(self, batch_size: int, past_len: int) -> np.ndarray:
+    def _decode_exact_attention_mask(self, batch_size: int, past_len: int) -> np.ndarray:
         key = (int(batch_size), int(past_len))
-        cached = self._decode_attention_mask_cache.get(key)
+        cached = self._decode_exact_attention_mask_cache.get(key)
         if cached is None:
-            cached = np.ones((int(batch_size), int(past_len) + 1), dtype=np.int64)
-            self._decode_attention_mask_cache[key] = cached
+            cached = _build_exact_talker_core_attention_mask(
+                attention_mask=np.ones((int(batch_size), int(past_len) + 1), dtype=np.int64),
+                cache_position=self._decode_cache_position(past_len),
+                dtype=self._talker_core_attention_mask_dtype(),
+            )
+            self._decode_exact_attention_mask_cache[key] = cached
         return cached
 
     def _decode_cache_position(self, past_len: int) -> np.ndarray:
@@ -1742,6 +2008,7 @@ class StreamingDecodeState:
             past_key_values=self.past_key_values,
             text_embed=text_embed,
             generation_step=self.frames_generated,
+            rng=self.rng,
             return_frame_embed=False,
             debug_context=debug_context,
         )
@@ -1847,11 +2114,14 @@ class StreamingAudioChunkBuffer:
         prompt: PromptInputs,
         audio_chunk_frames: int = 300,
         left_context_frames: int = 25,
+        debug_stream: bool = False,
     ) -> None:
         self.model = model
         self.prompt = prompt
         self.audio_chunk_frames = int(audio_chunk_frames)
         self.left_context_frames = int(left_context_frames)
+        self.debug_stream = bool(debug_stream)
+        self._memory_debug = _memory_debug_enabled(self.debug_stream)
         if self.audio_chunk_frames <= 0:
             raise ValueError("audio_chunk_frames must be positive")
         if self.left_context_frames < 0:
@@ -1878,7 +2148,12 @@ class StreamingAudioChunkBuffer:
             raise ValueError(f"code row must have shape [{expected_groups}], got {row.shape}")
         self.generated_codes.append(row)
 
-    def push_code(self, code_row: np.ndarray, state: StreamingDecodeState) -> list[AudioGenerationOutputs]:
+    def push_code(
+        self,
+        code_row: np.ndarray,
+        state: StreamingDecodeState,
+        debug_context: dict[str, Any] | None = None,
+    ) -> list[AudioGenerationOutputs]:
         self.append_code(code_row)
         # 首包和后续包目前使用同一个 chunk 大小；保留 first_audio_chunk_frames 字段，
         # 方便以后做“首包更小、后续更大”的低延迟策略。
@@ -1888,7 +2163,7 @@ class StreamingAudioChunkBuffer:
             else self.audio_chunk_frames
         )
         if self.available_generated_frames() - self.decoded_generated_frames >= chunk_frames:
-            return [self._decode_available(final=False, state=state)]
+            return [self._decode_available(final=False, state=state, debug_context=debug_context)]
         return []
 
     def mark_prefix_codes(self, prefix_frames: int) -> None:
@@ -1898,11 +2173,15 @@ class StreamingAudioChunkBuffer:
         self.public_code_start_frame = max(int(self.public_code_start_frame), prefix_frames)
         self.decoded_generated_frames = 0
 
-    def flush(self, state: StreamingDecodeState | None = None) -> AudioGenerationOutputs | None:
+    def flush(
+        self,
+        state: StreamingDecodeState | None = None,
+        debug_context: dict[str, Any] | None = None,
+    ) -> AudioGenerationOutputs | None:
         # 文本结束或手动 flush 时，把不足一个 chunk 的剩余 codec 也解出来。
         if self.available_generated_frames() <= self.decoded_generated_frames:
             return None
-        return self._decode_available(final=True, state=state)
+        return self._decode_available(final=True, state=state, debug_context=debug_context)
 
     def available_generated_frames(self) -> int:
         return max(0, len(self.generated_codes) - int(self.public_code_start_frame))
@@ -1919,10 +2198,27 @@ class StreamingAudioChunkBuffer:
             generated = np.zeros((0, self.model._num_code_groups()), dtype=np.int64)
         return np.concatenate([self.ref_code, generated], axis=0)
 
+    def _debug_state_summary(self, state: StreamingDecodeState | None) -> dict[str, Any] | None:
+        if state is None:
+            return None
+        try:
+            kv_length = int(state.kv_cache_length())
+        except Exception as exc:  # noqa: BLE001 - debug only.
+            kv_length = f"unavailable({exc})"
+        return {
+            "length": kv_length,
+            "layers": int(len(state.past_key_values)),
+            "frames_generated": int(state.frames_generated),
+            "total_output_frames": int(len(state.generated_codes)),
+            "finished": bool(state.finished),
+            "stop_reason": str(state.stop_reason),
+        }
+
     def _decode_available(
         self,
         final: bool,
         state: StreamingDecodeState | None,
+        debug_context: dict[str, Any] | None = None,
     ) -> AudioGenerationOutputs:
         # visible_codes 是对外可见的完整 code；decode_codes 则包含可用于左上下文的前缀。
         visible_codes = self.codes_array()
@@ -1939,6 +2235,20 @@ class StreamingAudioChunkBuffer:
         input_start = decode_start - context
         code_chunk = decode_codes[None, input_start:decode_end, :]
         generation = state.code_generation_output() if state is not None else None
+        _print_stream_memory_debug(
+            "audio.decode.before",
+            self._memory_debug,
+            debug_context=debug_context,
+            kv_summary=self._debug_state_summary(state),
+            extra={
+                "final": bool(final),
+                "decode_start_frame": int(decode_start),
+                "decode_end_frame": int(decode_end),
+                "input_start_frame": int(input_start),
+                "left_context_frames": int(context),
+                "visible_generated_frames": int(visible_end - visible_start),
+            },
+        )
         # _decode_code_chunk_to_audio 会输出包含左上下文的音频；下面再裁掉上下文 samples。
         decoded = self.model._decode_code_chunk_to_audio(
             audio_codes=code_chunk,
@@ -1974,6 +2284,21 @@ class StreamingAudioChunkBuffer:
                 f"audio_samples={decoded.audio.shape[0]}, expected={expected_samples}, "
                 f"frames={decode_start}:{decode_end}, context={context}, path={self.model.tokenizer_decode_runner.path}"
             )
+        # Streaming chunks should not keep talker OrtValue/KV references alive after
+        # tokenizer decode has already consumed the generated CPU codec ids.
+        self.model._release_code_generation_runtime(generation)
+        _print_stream_memory_debug(
+            "audio.decode.after_release",
+            self._memory_debug,
+            debug_context=debug_context,
+            kv_summary=self._debug_state_summary(state),
+            extra={
+                "final": bool(final),
+                "decode_start_frame": int(decode_start),
+                "decode_end_frame": int(decode_end),
+                "expected_samples": int(expected_samples),
+            },
+        )
         # 只保留新增区间的尾部音频，避免把 left_context 对应音频重复吐给用户。
         audio = np.ascontiguousarray(decoded.audio[-expected_samples:].astype(np.float32, copy=False))
         self.decoded_generated_frames = visible_end
@@ -2054,6 +2379,7 @@ class StreamingSessionBase:
         self.audio_chunk_frames = int(audio_chunk_frames)
         self.left_context_frames = int(left_context_frames)
         self.debug_stream = bool(debug_stream)
+        self._memory_debug = _memory_debug_enabled(self.debug_stream)
         self.max_kv_cache_len = None if max_kv_cache_len is None else int(max_kv_cache_len)
         self.kv_anchor_segment_count = max(0, int(kv_anchor_segment_count))
         self.pinned_anchor_segment_count = max(0, int(pinned_anchor_segment_count))
@@ -2076,6 +2402,14 @@ class StreamingSessionBase:
         self._completed_text_segments = 0
         self._pinned_anchor_segments: list[tuple[str, np.ndarray]] = []
         self._anchor_segments: deque[tuple[str, np.ndarray]] = deque(maxlen=self.kv_anchor_segment_count)
+        # KV 上限只在一个完整正文 segment 生成完后做标记。真正的 anchor
+        # reprompt 延迟到下一个正文 segment 到来之前，避免把触发超限的当前段
+        # 放到较弱的重建上下文里重新生成。
+        self._pending_kv_reprompt = False
+        self._pending_kv_reprompt_len: int | None = None
+        # pending 后保留一个正文段作为 lookahead：只有确认它后面还有正文时
+        # 才执行 reprompt；如果它就是最后一段，则在 end_text 中沿用完整 KV 收尾。
+        self._deferred_text_segment: str | None = None
 
     @property
     def sample_rate(self) -> int:
@@ -2096,9 +2430,27 @@ class StreamingSessionBase:
         if self._ended:
             raise RuntimeError("Cannot push text after end_text() has been called.")
         for segment in self.text_buffer.push(text_fragment):
+            # 新 segment 的出现证明之前暂存的 segment 不是全文结尾，此时才允许
+            # pending KV reprompt，并在新 branch 上完整生成暂存段。
+            if self._deferred_text_segment is not None:
+                deferred_segment = self._deferred_text_segment
+                self._deferred_text_segment = None
+                yield from self._consume_text_segment_iter(deferred_segment, allow_eos=False)
+
             if self.state is None:
                 # 第一段文本会触发 prompt 构建和 prefill。
                 yield from self._start_iter(segment, include_initial_eos=False)
+            elif self._pending_kv_reprompt:
+                self._deferred_text_segment = segment
+                self._print_stream_anchor_debug(
+                    "defer_next_segment",
+                    None,
+                    extra={
+                        "deferred_segment_chars": int(len(segment)),
+                        "pending_kv_len": self._pending_kv_reprompt_len,
+                        "max_kv_cache_len": self.max_kv_cache_len,
+                    },
+                )
             else:
                 yield from self._consume_text_segment_iter(segment, allow_eos=False)
 
@@ -2112,12 +2464,30 @@ class StreamingSessionBase:
         # 3. 用 tts_pad_embed 继续生成，直到 EOS 或 max_new_tokens；
         # 4. flush 最后一块不足 audio_chunk_frames 的音频。
         if not self._ended:
-            tail = "".join(self.text_buffer.finish())
+            tail_parts: list[str] = []
+            if self._deferred_text_segment is not None:
+                tail_parts.append(self._deferred_text_segment)
+                self._deferred_text_segment = None
+            tail_parts.extend(self.text_buffer.finish())
+            tail = "".join(tail_parts)
             if self.state is None:
                 yield from self._start_iter(tail, include_initial_eos=True)
             else:
                 if tail:
                     yield from self._consume_text_segment_iter(tail, allow_eos=False, source="tail")
+                # pending 只服务于“下一个正文 segment”。现在已经进入收尾阶段，
+                # 继续沿用完整的当前 KV 消费 tail/EOS/pad，不能为了清缓存单独重建。
+                if self._pending_kv_reprompt:
+                    self._print_stream_anchor_debug(
+                        "pending_skip_at_end",
+                        None,
+                        extra={
+                            "pending_kv_len": self._pending_kv_reprompt_len,
+                            "max_kv_cache_len": self.max_kv_cache_len,
+                        },
+                    )
+                    self._pending_kv_reprompt = False
+                    self._pending_kv_reprompt_len = None
                 if self.tts_eos_embed is None:
                     raise RuntimeError("streaming session is missing tts_eos_embed")
                 context = self._make_segment_debug_context(segment_text="<tts_eos>", source="tts_eos")
@@ -2138,10 +2508,10 @@ class StreamingSessionBase:
     def drain_iter(self, max_steps: int | None = None):
         yield from self._drain_to_eos_iter(max_steps=max_steps)
 
-    def flush(self) -> AudioGenerationOutputs | None:
+    def flush(self, debug_context: dict[str, Any] | None = None) -> AudioGenerationOutputs | None:
         if self.audio_buffer is None:
             return None
-        return self.audio_buffer.flush(self.state)
+        return self.audio_buffer.flush(self.state, debug_context=debug_context)
 
     def generated_codes(self) -> np.ndarray:
         if self.state is None:
@@ -2180,14 +2550,27 @@ class StreamingSessionBase:
             "total_output_frames": int(len(self.state.generated_codes)),
         }
 
+    def _print_memory_debug(
+        self,
+        label: str,
+        debug_context: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        _print_stream_memory_debug(
+            label,
+            self._memory_debug,
+            debug_context=debug_context,
+            kv_summary=self._debug_kv_summary(),
+            extra=extra,
+        )
+
     def _is_text_anchor_source(self, source: str | None) -> bool:
         return source in {"initial", "initial+tts_eos", "text", "tail", "reprompt"}
 
     def _is_kv_anchor_restore_source(self, source: str | None) -> bool:
-        # 只在后续仍可能继续到来的普通 text segment 前恢复 anchor。
-        # tail/tts_eos/tts_pad 已经处在收尾阶段，此时恢复会把最后一句从较早
-        # 的上下文分支重新生成，容易在音色和语气上产生突兀跳变。
-        return source in {"text"}
+        # 这里只控制 state_finished/max_new_tokens 这种“当前 branch 已无法继续”
+        # 的立即恢复。KV 上限使用单独的 pending 状态机，不在本函数提前判断。
+        return source in {"text", "tail"}
 
     def _print_stream_anchor_debug(
         self,
@@ -2293,14 +2676,52 @@ class StreamingSessionBase:
         self._completed_text_segments += 1
         self._save_anchor_segment(segment, self._capture_segment_codes(start_frame), debug_context)
 
-    def _should_reprompt_for_kv(self, debug_context: dict[str, Any] | None) -> bool:
-        if self.state is None or self.max_kv_cache_len is None:
-            return False
+    def _should_reprompt_for_kv(
+        self,
+        segment_steps: int,
+        debug_context: dict[str, Any] | None,
+    ) -> tuple[bool, str]:
+        if self.state is None:
+            return False, ""
         source = None if debug_context is None else debug_context.get("segment_source")
         if not self._is_kv_anchor_restore_source(source):
-            return False
+            return False, ""
+        segment_steps = max(0, int(segment_steps))
+        if segment_steps == 0:
+            return False, ""
+        if self.state.finished:
+            return True, "state_finished"
+        remaining_frames = int(self.state.max_codec_frames) - int(len(self.state.generated_codes))
+        if segment_steps > remaining_frames:
+            return True, "max_new_tokens_exceeded"
+        return False, ""
+
+    def _mark_pending_kv_reprompt_after_segment(
+        self,
+        debug_context: dict[str, Any] | None,
+    ) -> None:
+        """完整生成当前段后检查 KV；只标记下一正文段需要重建。"""
+        if self.state is None or self.max_kv_cache_len is None:
+            return
+        source = None if debug_context is None else debug_context.get("segment_source")
+        if source not in {"initial", "text", "reprompt"}:
+            return
         current_len = int(self.state.kv_cache_length())
-        return current_len > int(self.max_kv_cache_len)
+        if current_len <= int(self.max_kv_cache_len):
+            return
+
+        self._pending_kv_reprompt = True
+        self._pending_kv_reprompt_len = current_len
+        self._print_stream_anchor_debug(
+            "pending",
+            debug_context,
+            extra={
+                "reason": "kv_cache_len_exceeded_after_segment",
+                "current_kv_len": current_len,
+                "max_kv_cache_len": int(self.max_kv_cache_len),
+                **self._anchor_debug_summary(),
+            },
+        )
 
     def _print_reprompt_debug(
         self,
@@ -2308,13 +2729,18 @@ class StreamingSessionBase:
         before: dict[str, Any],
         anchor_text: str,
         anchor_code: np.ndarray | None,
+        reason: str,
+        segment_steps: int,
+        remaining_frames: int | None,
     ) -> None:
         self._print_stream_anchor_debug(
             "reprompt",
             debug_context,
             extra={
-                "reason": "kv_cache_len_exceeded",
+                "reason": str(reason),
                 "max_kv_cache_len": None if self.max_kv_cache_len is None else int(self.max_kv_cache_len),
+                "segment_embed_steps": int(segment_steps),
+                "branch_remaining_frames": None if remaining_frames is None else int(remaining_frames),
                 "kv_cache_before_reprompt": before,
                 "kv_cache_after_reprompt": self._debug_kv_summary(),
                 "anchor_text_chars": int(len(anchor_text)),
@@ -2394,6 +2820,7 @@ class StreamingSessionBase:
         yield from self._consume_pending_text_iter(allow_eos=include_initial_eos, debug_context=context)
         self._print_stream_segment_debug("end", context)
         self._maybe_save_kv_anchor(initial_text, start_frame, context)
+        self._mark_pending_kv_reprompt_after_segment(context)
 
     def _consume_text_segment_iter(
         self,
@@ -2402,11 +2829,43 @@ class StreamingSessionBase:
         allow_eos: bool = True,
         source: str = "text",
     ):
-        # 将新文本段转成 embedding 后排队；真正的模型推进在 _consume_pending_text_iter。
+        # 当前段只有在“上一段生成完成后已经标记 KV 超限”时才先重开。
+        # 当前段自身造成的超限会等它完整生成后再标记，留给下一正文段处理。
         context = self._make_segment_debug_context(segment_text=segment, source=source)
-        if self._should_reprompt_for_kv(context):
+        segment_embeds = self.model.prompt_builder.target_text_embeds(segment)
+        segment_steps = int(segment_embeds.shape[1])
+        self._print_memory_debug(
+            "segment.before_check",
+            debug_context=context,
+            extra={
+                "segment_embed_steps": int(segment_steps),
+                "max_kv_cache_len": None if self.max_kv_cache_len is None else int(self.max_kv_cache_len),
+            },
+        )
+        pending_kv_reprompt = bool(self._pending_kv_reprompt and source == "text")
+        if pending_kv_reprompt:
+            should_reprompt = True
+            reason = "pending_kv_cache_len_exceeded"
+            self._pending_kv_reprompt = False
+            self._pending_kv_reprompt_len = None
+        else:
+            should_reprompt, reason = self._should_reprompt_for_kv(segment_steps, context)
+        if should_reprompt:
             before = self._debug_kv_summary()
-            yield from self._finish_current_branch_for_reprompt_iter()
+            remaining_frames = None if self.state is None else max(
+                0,
+                int(self.state.max_codec_frames) - int(len(self.state.generated_codes)),
+            )
+            self._print_memory_debug(
+                "reprompt.before_flush",
+                debug_context=context,
+                extra={
+                    "reason": str(reason),
+                    "segment_embed_steps": int(segment_steps),
+                    "branch_remaining_frames": None if remaining_frames is None else int(remaining_frames),
+                },
+            )
+            yield from self._finish_current_branch_for_reprompt_iter(debug_context=context)
             anchor_text, anchor_code = self._combined_anchor()
             yield from self._start_iter(
                 segment,
@@ -2415,31 +2874,68 @@ class StreamingSessionBase:
                 anchor_text=anchor_text,
                 anchor_code=anchor_code,
             )
-            self._print_reprompt_debug(context, before, anchor_text, anchor_code)
+            self._print_reprompt_debug(
+                context,
+                before,
+                anchor_text,
+                anchor_code,
+                reason=reason,
+                segment_steps=segment_steps,
+                remaining_frames=remaining_frames,
+            )
+            self._print_memory_debug(
+                "reprompt.after_restart",
+                debug_context=context,
+                extra={
+                    "reason": str(reason),
+                    "segment_embed_steps": int(segment_steps),
+                    "branch_remaining_frames": None if remaining_frames is None else int(remaining_frames),
+                },
+            )
             return
         self._print_stream_segment_debug("begin", context)
         start_frame = 0 if self.state is None else len(self.state.generated_codes)
-        self.text_embeds.append_segment(segment)
+        self.text_embeds.extend_sequence(segment_embeds)
         yield from self._consume_pending_text_iter(discard=discard, allow_eos=allow_eos, debug_context=context)
         self._print_stream_segment_debug("end", context)
+        self._print_memory_debug(
+            "segment.after_consume",
+            debug_context=context,
+            extra={
+                "segment_embed_steps": int(segment_steps),
+                "discard": bool(discard),
+                "allow_eos": bool(allow_eos),
+            },
+        )
         if not discard:
             self._maybe_save_kv_anchor(segment, start_frame, context)
+            self._mark_pending_kv_reprompt_after_segment(context)
 
-    def _finish_current_branch_for_reprompt_iter(self):
+    def _finish_current_branch_for_reprompt_iter(self, debug_context: dict[str, Any] | None = None):
         if self.state is None:
             return
-        if not self.state.finished:
-            if self.tts_eos_embed is None:
-                raise RuntimeError("streaming session is missing tts_eos_embed")
-            context = self._make_segment_debug_context(segment_text="<reprompt_tts_eos>", source="reprompt_tts_eos")
-            self._print_stream_segment_debug("begin", context)
-            self.text_embeds.append_embed(self.tts_eos_embed)
-            yield from self._consume_pending_text_iter(allow_eos=False, debug_context=context)
-            self._print_stream_segment_debug("end", context)
-            yield from self._drain_to_eos_iter()
-        final = self.flush()
+        self._print_memory_debug(
+            "reprompt.flush_before",
+            debug_context=debug_context,
+            extra={
+                "state_finished": bool(self.state.finished),
+                "current_kv_len": int(self.state.kv_cache_length()),
+                "generated_frames": int(len(self.state.generated_codes)),
+            },
+        )
+        final = self.flush(debug_context=debug_context)
         if final is not None and final.audio.size:
             yield final
+        self._print_memory_debug(
+            "reprompt.flush_after",
+            debug_context=debug_context,
+            extra={
+                "yielded_audio": bool(final is not None and final.audio.size),
+                "state_finished": bool(self.state.finished),
+                "current_kv_len": int(self.state.kv_cache_length()),
+                "generated_frames": int(len(self.state.generated_codes)),
+            },
+        )
 
     def _build_streaming_prompt(
         self,
@@ -2472,8 +2968,8 @@ class StreamingSessionBase:
         )
         self.tts_pad_embed = prompt.tts_pad_embed
         self.tts_eos_embed = self._resolve_tts_eos_embed(prompt)
-        # max_new_tokens 额外加上 trailing_text_hidden 长度，是为了给初始文本 embedding
-        # 留出对应的 codec 生成步数，避免刚启动就触发 max_new_tokens。
+        # max_new_tokens 仍然是当前 branch 的上限；这里额外加上 trailing_text_hidden
+        # 长度，避免 prefill 已经吃掉的首段文本把可用 codec 帧数挤没了。
         self.state = self.state_cls(
             model=self.model,
             prompt=prompt,
@@ -2493,11 +2989,22 @@ class StreamingSessionBase:
             prompt=prompt,
             audio_chunk_frames=self.audio_chunk_frames,
             left_context_frames=self.left_context_frames,
+            debug_stream=self.debug_stream,
         )
         # prompt 构建时已经为 initial_text 准备了剩余待消费的 trailing_text_hidden；
         # 某些 prompt builder 会把第一帧 text/codec 条件提前放进 prefill。
         # 后续 push 进来的文本段则通过 append_segment 单独转 embedding。
         self.text_embeds.extend_sequence(prompt.trailing_text_hidden)
+        self._print_memory_debug(
+            "session.start",
+            debug_context=debug_context,
+            extra={
+                "max_new_tokens": int(self.max_new_tokens),
+                "max_kv_cache_len": None if self.max_kv_cache_len is None else int(self.max_kv_cache_len),
+                "audio_chunk_frames": int(self.audio_chunk_frames),
+                "left_context_frames": int(self.left_context_frames),
+            },
+        )
 
     def _consume_pending_text_iter(
         self,
@@ -2536,6 +3043,15 @@ class StreamingSessionBase:
         else:
             steps_left = remaining_steps
         context = self._make_segment_debug_context(segment_text="<tts_pad>", source="tts_pad")
+        self._print_memory_debug(
+            "tts_pad.begin",
+            debug_context=context,
+            extra={
+                "max_steps": int(steps_left),
+                "remaining_steps": int(remaining_steps),
+                "max_tts_pad_steps": None if self.max_tts_pad_steps is None else int(self.max_tts_pad_steps),
+            },
+        )
         self._print_stream_segment_debug(
             "begin",
             context,
@@ -2554,12 +3070,20 @@ class StreamingSessionBase:
             steps_left -= 1
             step_in_segment += 1
         self._print_stream_segment_debug("end", context, extra={"steps_consumed": step_in_segment})
+        self._print_memory_debug(
+            "tts_pad.end",
+            debug_context=context,
+            extra={
+                "steps_consumed": int(step_in_segment),
+                "remaining_steps": int(steps_left),
+            },
+        )
 
     def _push_code_iter(self, code_row: np.ndarray, debug_context: dict[str, Any] | None = None):
         # codec frame 进入音频缓冲；只有攒够 chunk 或最终 flush 时才会 yield 音频。
         if self.audio_buffer is None or self.state is None:
             raise RuntimeError("streaming session has not been started")
-        for chunk in self.audio_buffer.push_code(code_row, self.state):
+        for chunk in self.audio_buffer.push_code(code_row, self.state, debug_context=debug_context):
             if chunk.audio.size:
                 if debug_context:
                     chunk.metadata["stream_segment"] = {
@@ -2614,8 +3138,9 @@ class ConditionedSegmentStreamingSession:
     """Base ICL、Custom、Design 共用的分段重组 prompt 流式会话。
 
     每个文本 segment 单独构建一个完整的 non-streaming prompt，不复用
-    上一段的 KV cache。为了让音色和语气连续，把最近若干段已经生成的
-    codec codes 作为 anchor 放进下一段 prompt 的 in-context 前缀里。
+    上一段的 KV cache；segment 内部则逐帧生成 codec，并按 audio_chunk_frames
+    分块解码返回。为了让音色和语气连续，完整 segment 生成结束后，才把
+    它的全部 codec codes 保存为下一段 prompt 的 in-context anchor。
     """
 
     stream_debug_prefix = "conditioned_segment"
@@ -2636,6 +3161,8 @@ class ConditionedSegmentStreamingSession:
         eos_token_id: int | None = None,
         rng: np.random.Generator | None = None,
         seed: int | None = 1234,
+        audio_chunk_frames: int = 300,
+        left_context_frames: int = 25,
         min_text_chunk_chars: int = 20,
         max_text_chunk_chars: int = 80,
         debug_stream: bool = False,
@@ -2657,6 +3184,12 @@ class ConditionedSegmentStreamingSession:
         self.min_new_tokens = int(min_new_tokens)
         self.eos_token_id = eos_token_id
         self.rng = model._resolve_rng(rng=rng, seed=seed)
+        self.audio_chunk_frames = int(audio_chunk_frames)
+        self.left_context_frames = int(left_context_frames)
+        if self.audio_chunk_frames <= 0:
+            raise ValueError("audio_chunk_frames must be positive")
+        if self.left_context_frames < 0:
+            raise ValueError("left_context_frames must be non-negative")
         self.text_buffer = StreamingTextBuffer(min_chars=min_text_chunk_chars, max_chars=max_text_chunk_chars)
         self.debug_stream = bool(debug_stream)
         self.debug_stream_summary = bool(debug_stream_summary)
@@ -2681,6 +3214,8 @@ class ConditionedSegmentStreamingSession:
                 f"kv_anchor_segment_count={int(self.kv_anchor_segment_count)} "
                 f"pinned_anchor_segment_count={int(self.pinned_anchor_segment_count)} "
                 f"max_anchor_code_frames={self.max_anchor_code_frames!r} "
+                f"audio_chunk_frames={self.audio_chunk_frames} "
+                f"left_context_frames={self.left_context_frames} "
                 "max_kv_cache_len_behavior='not_used_because_each_segment_builds_a_new_prompt'",
                 flush=True,
             )
@@ -2693,6 +3228,8 @@ class ConditionedSegmentStreamingSession:
                 f"kv_anchor_segment_count={int(self.kv_anchor_segment_count)} "
                 f"pinned_anchor_segment_count={int(self.pinned_anchor_segment_count)} "
                 f"max_anchor_code_frames={self.max_anchor_code_frames!r} "
+                f"audio_chunk_frames={self.audio_chunk_frames} "
+                f"left_context_frames={self.left_context_frames} "
                 f"debug_stream_every_n={int(self.debug_stream_every_n)} "
                 f"extra={init_extra}",
                 flush=True,
@@ -2956,13 +3493,19 @@ class ConditionedSegmentStreamingSession:
             anchor_text=anchor_text,
             anchor_code=anchor_code,
         )
+        prompt.metadata["debug_tts_segment"] = {
+            "segment_index": int(segment_index),
+            "segment_source": str(source),
+            "segment_chars": int(len(segment)),
+            "segment_preview": self._segment_preview(segment),
+        }
         prompt_extra = {
             "inputs_embeds_shape": tuple(int(dim) for dim in prompt.inputs_embeds.shape),
             "attention_mask_shape": tuple(int(dim) for dim in prompt.attention_mask.shape),
             "trailing_text_hidden_shape": tuple(int(dim) for dim in prompt.trailing_text_hidden.shape),
             "trailing_text_hidden_is_tts_pad": bool(prompt.trailing_text_hidden.shape[1] == 1),
             "non_streaming_mode": bool(prompt.metadata.get("non_streaming_mode")),
-            "streaming_strategy": "segment_reprompt_with_anchor_codes",
+            "streaming_strategy": "segment_reprompt_with_anchor_codes_and_streaming_decode",
             **self._prompt_debug_extra(prompt),
         }
         self._print_segment_debug(
@@ -2999,9 +3542,16 @@ class ConditionedSegmentStreamingSession:
             },
         )
 
-        output = self.model.generate_audio_from_prompt(
+        generated_code_parts: list[np.ndarray] = []
+        audio_samples = 0
+        audio_chunk_count = 0
+        code_chunk_count = 0
+        stopped = False
+        stop_reason = "running"
+        for output in self.model.iter_audio_chunks_from_prompt(
             prompt=prompt,
             max_new_tokens=self.max_new_tokens,
+            chunk_frames=self.audio_chunk_frames,
             do_sample=self.do_sample,
             top_k=self.top_k,
             top_p=self.top_p,
@@ -3011,17 +3561,57 @@ class ConditionedSegmentStreamingSession:
             eos_token_id=self.eos_token_id,
             rng=self.rng,
             seed=None,
-        )
-        generated_codes = output.code_generation.codes if output.code_generation is not None else output.codes
-        generated_codes = np.asarray(generated_codes, dtype=np.int64)
-        if generated_codes.ndim == 2:
-            generated_codes = generated_codes[None, :, :]
+            left_context_frames=self.left_context_frames,
+        ):
+            code_chunk_count += 1
+            generation = output.code_generation
+            if generation is not None:
+                chunk_codes = np.asarray(generation.codes, dtype=np.int64)
+                if chunk_codes.ndim == 2:
+                    chunk_codes = chunk_codes[None, :, :]
+                if chunk_codes.shape[1] > 0:
+                    # 必须在继续生成下一 codec chunk 前复制；运行时状态会主动释放，
+                    # 但 anchor 需要完整、稳定的纯新生成 codec。
+                    generated_code_parts.append(np.ascontiguousarray(chunk_codes.copy()))
+                stopped = bool(generation.stopped)
+                stop_reason = str(generation.stop_reason)
+            else:
+                stopped = bool(output.stopped)
+                stop_reason = str(output.stop_reason)
+
+            if not output.audio.size:
+                continue
+            audio_samples += int(output.audio.shape[0])
+            output.metadata.update(
+                {
+                    "streaming": True,
+                    "streaming_strategy": "icl_segment_reprompt_with_streaming_codec_decode",
+                    "segment_chunk_index": int(audio_chunk_count),
+                    "segment_index": int(segment_index),
+                    "segment_source": str(source),
+                    "segment_text": str(segment),
+                    "segment_chars": int(len(segment)),
+                    "audio_chunk_frames": int(self.audio_chunk_frames),
+                    "left_context_frames": int(self.left_context_frames),
+                }
+            )
+            audio_chunk_count += 1
+            yield output
+
+        if generated_code_parts:
+            generated_codes = np.concatenate(generated_code_parts, axis=1)
+        else:
+            generated_codes = np.zeros((1, 0, self.model._num_code_groups()), dtype=np.int64)
         saved_as_next_anchor = self._save_anchor_segment(segment, generated_codes)
         end_extra = {
             "generated_frames": int(generated_codes.shape[1]),
-            "audio_samples": int(output.audio.shape[0]),
-            "stopped": bool(output.stopped),
-            "stop_reason": str(output.stop_reason),
+            "audio_samples": int(audio_samples),
+            "audio_chunk_count": int(audio_chunk_count),
+            "code_chunk_count": int(code_chunk_count),
+            "audio_chunk_frames": int(self.audio_chunk_frames),
+            "left_context_frames": int(self.left_context_frames),
+            "stopped": bool(stopped),
+            "stop_reason": str(stop_reason),
             "saved_as_next_anchor": bool(saved_as_next_anchor),
             "next_segment_will_reprompt": True,
             **self._anchor_debug_summary(),
@@ -3046,6 +3636,8 @@ class ConditionedSegmentStreamingSession:
                 in {
                     "generated_frames",
                     "audio_samples",
+                    "audio_chunk_count",
+                    "code_chunk_count",
                     "stopped",
                     "stop_reason",
                     "saved_as_next_anchor",
@@ -3055,7 +3647,6 @@ class ConditionedSegmentStreamingSession:
                 }
             },
         )
-        yield output
 
 
 class VoiceCloneIclSegmentStreamingSession(ConditionedSegmentStreamingSession):
@@ -3200,12 +3791,6 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
     """Base voice-clone ONNX model path: prompt construction + talker prefill."""
 
     prompt_builder_cls = BaseVoiceClonePromptBuilder
-
-    def _preload_sessions(self) -> None:
-        self.prompt_builder._get_tokenizer_encoder_runner()
-        self.prompt_builder._get_speaker_encoder_runner()
-        self._preload_decode_sessions()
-        _ = self.tokenizer_decode_runner
 
     def build_clone_prompt(
         self,

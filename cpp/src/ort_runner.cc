@@ -115,6 +115,10 @@ OrtRunner::OrtRunner(Ort::Env& env, OrtRunnerOptions options)
   auto session_options = BuildOptions(options_);
   session_ = std::make_unique<Ort::Session>(env, options_.model_path.c_str(), session_options);
   InitNames();
+  // Ort::Value keeps pointers into these buffers until RunIo returns. Allocate
+  // every per-input slot up front so growing the outer container can never
+  // relocate a live fp16 backing store while a large talker feed is assembled.
+  fp16_storage_.resize(input_names_.size());
   load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
@@ -197,17 +201,45 @@ std::vector<Ort::Value> OrtRunner::RunIo(std::unordered_map<std::string, Ort::Va
                                          const std::vector<std::string>& outputs,
                                          const std::unordered_set<std::string>& device_outputs) const {
   (void)device_outputs;
+  std::vector<const char*> input_name_ptrs;
+  std::vector<Ort::Value> input_values;
+  input_name_ptrs.reserve(input_names_.size());
+  input_values.reserve(input_names_.size());
+  for (const auto& name : input_names_) {
+    auto it = inputs.find(name);
+    if (it == inputs.end()) {
+      throw std::runtime_error("missing required ONNX input '" + name + "' for " + options_.model_path.string());
+    }
+    input_name_ptrs.push_back(name.c_str());
+    input_values.push_back(std::move(it->second));
+  }
+  std::vector<const char*> output_name_ptrs;
+  output_name_ptrs.reserve(outputs.size());
+  for (const auto& name : outputs) {
+    output_name_ptrs.push_back(name.c_str());
+  }
+  auto out = session_->Run(Ort::RunOptions{nullptr},
+                           input_name_ptrs.data(),
+                           input_values.data(),
+                           input_values.size(),
+                           output_name_ptrs.data(),
+                           output_name_ptrs.size());
+  fp16_storage_index_ = 0;
+  return out;
+}
+
+std::vector<Ort::Value> OrtRunner::RunIoBinding(std::unordered_map<std::string, Ort::Value>& inputs,
+                                                const std::vector<std::string>& outputs) const {
   Ort::IoBinding binding(*session_);
   for (const auto& name : input_names_) {
     auto it = inputs.find(name);
-    if (it != inputs.end()) binding.BindInput(name.c_str(), it->second);
+    if (it == inputs.end()) {
+      throw std::runtime_error("missing required ONNX input '" + name + "' for " + options_.model_path.string());
+    }
+    binding.BindInput(name.c_str(), it->second);
   }
   for (const auto& name : outputs) {
-    if (options_.use_cuda) {
-      binding.BindOutput(name.c_str(), cuda_memory_);
-    } else {
-      binding.BindOutput(name.c_str(), cpu_memory_);
-    }
+    binding.BindOutput(name.c_str(), options_.use_cuda ? cuda_memory_ : cpu_memory_);
   }
   session_->Run(Ort::RunOptions{nullptr}, binding);
   binding.SynchronizeOutputs();

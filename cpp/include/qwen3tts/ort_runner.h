@@ -39,6 +39,8 @@ class OrtRunner {
   std::vector<Ort::Value> RunIo(std::unordered_map<std::string, Ort::Value>& inputs,
                                 const std::vector<std::string>& outputs,
                                 const std::unordered_set<std::string>& device_outputs) const;
+  std::vector<Ort::Value> RunIoBinding(std::unordered_map<std::string, Ort::Value>& inputs,
+                                       const std::vector<std::string>& outputs) const;
 
   FloatTensor CopyFloatTensor(const Ort::Value& value) const;
   std::vector<float> CopyLastLogits(const Ort::Value& value) const;

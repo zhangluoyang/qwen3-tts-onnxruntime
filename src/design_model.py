@@ -55,10 +55,6 @@ class VoiceDesignStreamingSession(StreamingSessionBase):
 class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
     prompt_builder_cls = VoiceDesignPromptBuilder
 
-    def _preload_sessions(self) -> None:
-        self._preload_decode_sessions()
-        _ = self.tokenizer_decode_runner
-
     def build_prompt(
         self,
         text: str,

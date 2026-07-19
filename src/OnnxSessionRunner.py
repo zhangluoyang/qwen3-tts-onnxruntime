@@ -159,6 +159,52 @@ class OnnxSessionRunner:
             for input_name, input_value in (feed or {}).items()
         }
 
+    def _debug_value_summary(self, value):
+        if is_ortvalue(value):
+            shape = value.shape() if callable(getattr(value, "shape", None)) else getattr(value, "shape", None)
+            return {
+                "kind": "OrtValue",
+                "shape": tuple(int(dim) for dim in shape) if shape is not None else None,
+                "device": value.device_name(),
+                "dtype": str(value.data_type()),
+            }
+        array = np.asarray(value)
+        summary = {
+            "kind": "ndarray",
+            "shape": tuple(int(dim) for dim in array.shape),
+            "dtype": str(array.dtype),
+        }
+        if array.size and np.issubdtype(array.dtype, np.number):
+            flat = array.reshape(-1)
+            summary.update(
+                {
+                    "min": float(np.min(flat)),
+                    "max": float(np.max(flat)),
+                    "first_values": [float(item) for item in flat[:6]],
+                    "last_values": [float(item) for item in flat[-6:]],
+                }
+            )
+        return summary
+
+    def _debug_feed_summary(self, feed):
+        return {
+            str(input_name): self._debug_value_summary(input_value)
+            for input_name, input_value in (feed or {}).items()
+        }
+
+    def _print_run_error_context(self, exc, output_names, feed, *, iobinding):
+        print(
+            "[onnx-error] "
+            f"runner={self.name} "
+            f"path={self.path} "
+            f"providers={self.providers} "
+            f"iobinding={bool(iobinding)} "
+            f"outputs={output_names} "
+            f"error={exc!r} "
+            f"feed={self._debug_feed_summary(feed)}",
+            flush=True,
+        )
+
     def run(
         self,
         output_names=None,
@@ -176,16 +222,21 @@ class OnnxSessionRunner:
         should_iobind = self.use_iobinding if use_iobinding is None else bool(use_iobinding)
 
         start = time.perf_counter()
-        if should_iobind:
-            outputs = self.run_iobinding(
-                output_names,
-                feed,
-                copy_outputs_to_cpu=copy_outputs_to_cpu,
-                feed_is_prepared=True,
-                output_device_overrides=output_device_overrides,
-            )
-        else:
-            outputs = self.session.run(output_names, self._plain_run_feed(feed))
+        try:
+            if should_iobind:
+                outputs = self.run_iobinding(
+                    output_names,
+                    feed,
+                    copy_outputs_to_cpu=copy_outputs_to_cpu,
+                    feed_is_prepared=True,
+                    output_device_overrides=output_device_overrides,
+                )
+            else:
+                outputs = self.session.run(output_names, self._plain_run_feed(feed))
+        except Exception as exc:
+            if not should_iobind:
+                self._print_run_error_context(exc, output_names, feed, iobinding=False)
+            raise
         if active_timer is not None:
             active_timer.add(f"onnx.{timing_name}", time.perf_counter() - start)
         return outputs
@@ -216,7 +267,11 @@ class OnnxSessionRunner:
             else:
                 binding.bind_output(output_name, device_type=device_type, device_id=device_id)
 
-        self.session.run_with_iobinding(binding)
+        try:
+            self.session.run_with_iobinding(binding)
+        except Exception as exc:
+            self._print_run_error_context(exc, output_names, feed, iobinding=True)
+            raise
         return binding.copy_outputs_to_cpu() if copy_outputs_to_cpu else binding.get_outputs()
 
     def to_device_ortvalue(self, array, device="cuda", device_id=0):

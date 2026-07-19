@@ -6,7 +6,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <random>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -68,9 +67,21 @@ struct SegmentStreamOptions {
   int64_t max_tts_pad_steps = -1;
   bool debug_stream = false;
   StreamContextMode context_mode = StreamContextMode::kRefCodeIcl;
+  // 回调在模型线程中同步触发：text_delta_callback 表示上游文本到达，
+  // audio_chunk_callback 表示一包新增 PCM 已经可以立即播放/发送。
+  std::function<void(size_t, const std::string&)> text_delta_callback;
+  std::function<void()> text_end_callback;
+  std::function<void(const CloneResult&)> audio_chunk_callback;
+  // 使用回调的实时服务可以关闭结果收集，避免完整音频继续滞留在内存中。
+  bool collect_output_chunks = true;
 };
 
 SegmentStreamOptions BaseCloneStreamOptions();
+
+// 每次调用返回下一条文本增量；返回 nullopt 表示上游文本已经结束。
+// 可直接包装阻塞队列、WebSocket 或 LLM streaming iterator。
+using TextDeltaSource = std::function<std::optional<std::string>()>;
+using AudioChunkEmitter = std::function<void(CloneResult&&)>;
 
 struct VoiceCloneReference {
   std::filesystem::path audio_path;
@@ -85,8 +96,14 @@ class Qwen3TTSOnnxModelBase {
   CloneResult GenerateAudioFromPrompt(const CloneInputs& prompt, const GenerationOptions& options);
   CloneResult GenerateAudioFromPrompt(const CloneInputs& prompt,
                                       const GenerationOptions& options,
-                                      std::mt19937_64* rng);
-  std::vector<std::pair<std::string, double>> SessionLoadTimings() const;
+                                      Pcg64* rng);
+  CloneResult GenerateAudioChunksFromPrompt(const CloneInputs& prompt,
+                                            const GenerationOptions& options,
+                                            int64_t audio_chunk_frames,
+                                            int64_t left_context_frames,
+                                            Pcg64* rng,
+                                            const AudioChunkEmitter& emit_chunk);
+  virtual std::vector<std::pair<std::string, double>> SessionLoadTimings() const;
   int64_t AudioSampleRate() const;
   int64_t NumCodeGroups() const;
 
@@ -133,10 +150,6 @@ class Qwen3TTSOnnxModelBase {
   FloatTensor TextProject(const Int64Tensor& input_ids) const;
   FloatTensor CodecEmbed(const Int64Tensor& token_ids) const;
   FloatTensor RefCodeEmbed(const Int64Tensor& ref_code) const;
-  OrtRunner& TokenizerEncodeRunner() const;
-  OrtRunner& SpeakerEncoderRunner() const;
-  Int64Tensor EncodeReferenceAudioFile(const std::filesystem::path& path) const;
-  FloatTensor EncodeSpeakerEmbeddingFile(const std::filesystem::path& path) const;
 
   FloatTensor TargetTextEmbeds(const std::string& text) const;
   Int64Tensor TargetTextIds(const std::string& text) const;
@@ -180,7 +193,7 @@ class Qwen3TTSOnnxModelBase {
                                                            bool include_initial_eos,
                                                            const std::string& anchor_text,
                                                            const Int64Tensor& anchor_code)>;
-  std::vector<CloneResult> RunContinuousStream(const std::vector<std::string>& text_deltas,
+  std::vector<CloneResult> RunContinuousStream(const TextDeltaSource& text_delta_source,
                                                const SegmentStreamOptions& options,
                                                const StreamingPromptBuilder& prompt_builder);
 
@@ -190,14 +203,13 @@ class Qwen3TTSOnnxModelBase {
   Qwen2BpeTokenizer tokenizer_;
   OrtRunner text_project_;
   OrtRunner codec_embed_;
-  mutable std::unique_ptr<OrtRunner> tokenizer_encode_;
-  mutable std::unique_ptr<OrtRunner> speaker_encoder_;
   ClonePipeline pipeline_;
 };
 
 class BaseQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
  public:
   explicit BaseQwen3TTSOnnxModel(Qwen3TTSModelConfig config);
+  std::vector<std::pair<std::string, double>> SessionLoadTimings() const override;
 
   CloneInputs BuildClonePrompt(const std::string& text,
                                const std::string& language,
@@ -225,6 +237,16 @@ class BaseQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
                                                          const VoiceCloneReference& reference,
                                                          const std::string& language = "auto",
                                                          const SegmentStreamOptions& options = BaseCloneStreamOptions());
+  std::vector<CloneResult> StreamCloneAudioFromReference(const TextDeltaSource& text_delta_source,
+                                                         const VoiceCloneReference& reference,
+                                                         const std::string& language = "auto",
+                                                         const SegmentStreamOptions& options = BaseCloneStreamOptions());
+
+ private:
+  Int64Tensor EncodeReferenceAudioFile(const std::filesystem::path& path) const;
+  FloatTensor EncodeSpeakerEmbeddingFile(const std::filesystem::path& path) const;
+  OrtRunner tokenizer_encode_;
+  OrtRunner speaker_encoder_;
 };
 
 class CustomQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
@@ -255,6 +277,11 @@ class CustomQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
                                              const std::string& language = "auto",
                                              const std::string& instruct = "",
                                              const SegmentStreamOptions& options = SegmentStreamOptions{});
+  std::vector<CloneResult> StreamCustomVoice(const TextDeltaSource& text_delta_source,
+                                             const std::string& speaker,
+                                             const std::string& language = "auto",
+                                             const std::string& instruct = "",
+                                             const SegmentStreamOptions& options = SegmentStreamOptions{});
 
  private:
   std::string NormalizeSpeaker(const std::string& speaker) const;
@@ -278,6 +305,10 @@ class DesignQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
                                   const std::string& language = "auto",
                                   const GenerationOptions& options = GenerationOptions{});
   std::vector<CloneResult> StreamVoiceDesign(const std::vector<std::string>& text_deltas,
+                                             const std::string& instruct,
+                                             const std::string& language = "auto",
+                                             const SegmentStreamOptions& options = SegmentStreamOptions{});
+  std::vector<CloneResult> StreamVoiceDesign(const TextDeltaSource& text_delta_source,
                                              const std::string& instruct,
                                              const std::string& language = "auto",
                                              const SegmentStreamOptions& options = SegmentStreamOptions{});

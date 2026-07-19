@@ -270,14 +270,14 @@ using SegmentPromptBuilder =
     std::function<CloneInputs(const std::string& segment, const std::string& anchor_text, const Int64Tensor& anchor_code)>;
 
 std::vector<CloneResult> RunSegmentStream(Qwen3TTSOnnxModelBase& model,
-                                          const std::vector<std::string>& text_deltas,
+                                          const TextDeltaSource& text_delta_source,
                                           const SegmentStreamOptions& options,
                                           const SegmentPromptBuilder& prompt_builder) {
   StreamingTextBuffer text_buffer(options.min_text_chunk_chars, options.max_text_chunk_chars);
   std::vector<std::pair<std::string, Int64Tensor>> pinned_segments;
   std::deque<std::pair<std::string, Int64Tensor>> rolling_segments;
   std::vector<CloneResult> outputs;
-  std::mt19937_64 stream_rng(options.generation.seed);
+  Pcg64 stream_rng(options.generation.seed);
 
   auto debug_log = [&](const std::string& message) {
     if (options.debug_stream) {
@@ -350,19 +350,42 @@ std::vector<CloneResult> RunSegmentStream(Qwen3TTSOnnxModelBase& model,
     debug_log("segment.begin chars=" + std::to_string(Utf8CharCount(segment)) +
               " anchor_frames=" + std::to_string(anchor_code.shape()[1]));
     CloneInputs prompt = prompt_builder(segment, anchor_text, anchor_code);
-    // Python 的 ConditionedSegmentStreamingSession 会把同一个 rng 传给每个 segment，
-    // seed=None；这里也让随机状态跨 segment 继续推进，避免每段都从同一 seed 重新采样。
-    CloneResult result = model.GenerateAudioFromPrompt(prompt, options.generation, &stream_rng);
+    int64_t audio_chunk_count = 0;
+    int64_t audio_samples = 0;
+    // 与 Python ICL 一致：同一个 RNG 跨 segment 连续推进；每个 segment 独立
+    // prefill，但 codec 每攒够 audio_chunk_frames 就立即 decode/emit。
+    CloneResult result = model.GenerateAudioChunksFromPrompt(
+        prompt,
+        options.generation,
+        options.audio_chunk_frames,
+        options.left_context_frames,
+        &stream_rng,
+        [&](CloneResult&& chunk) {
+          ++audio_chunk_count;
+          audio_samples += static_cast<int64_t>(chunk.audio.size());
+          if (options.audio_chunk_callback) options.audio_chunk_callback(chunk);
+          if (options.collect_output_chunks) outputs.push_back(std::move(chunk));
+        });
+    // 只有 segment 完整生成结束后，才把全部纯新生成 codec 保存为下一段 anchor。
     save_anchor(segment, result.generated_codes);
-    debug_log("segment.end generated_frames=" + std::to_string(result.generated_codes.shape()[1]));
-    outputs.push_back(std::move(result));
+    debug_log("segment.end generated_frames=" + std::to_string(result.generated_codes.shape()[1]) +
+              " audio_chunks=" + std::to_string(audio_chunk_count) +
+              " audio_samples=" + std::to_string(audio_samples) +
+              " stopped=" + std::to_string(result.stopped ? 1 : 0) +
+              " stop_reason=" + result.stop_reason);
   };
 
-  for (const auto& delta : text_deltas) {
-    for (const auto& segment : text_buffer.Push(delta)) {
+  size_t delta_index = 0;
+  while (true) {
+    std::optional<std::string> delta = text_delta_source();
+    if (!delta) break;
+    if (options.text_delta_callback) options.text_delta_callback(delta_index, *delta);
+    for (const auto& segment : text_buffer.Push(*delta)) {
       generate_segment(segment);
     }
+    ++delta_index;
   }
+  if (options.text_end_callback) options.text_end_callback();
   for (const auto& segment : text_buffer.Finish()) {
     generate_segment(segment);
   }
@@ -376,10 +399,12 @@ Qwen3TTSOnnxModelBase::Qwen3TTSOnnxModelBase(Qwen3TTSModelConfig config)
       ids_(LoadModelIds(config_.model_dir)),
       env_(ORT_LOGGING_LEVEL_WARNING, "qwen3tts_model_cpp"),
       tokenizer_(config_.model_dir),
+      // 与 Python DEFAULT_PROMPT_PROVIDERS 一致：prompt 构建固定走 CPU。
+      // 这些 session 只在 prefill/segment 重建时运行；逐帧 talker 仍在 GPU。
       text_project_(env_, OrtRunnerOptions{config_.onnx_dir / "text_project" / "text_project.onnx",
-                                           config_.use_cuda, config_.cuda_device_id}),
+                                           false, config_.cuda_device_id}),
       codec_embed_(env_, OrtRunnerOptions{config_.onnx_dir / "codec_embed" / "codec_embed.onnx",
-                                          config_.use_cuda, config_.cuda_device_id}),
+                                          false, config_.cuda_device_id}),
       pipeline_(MakeRuntimeConfig(GenerationOptions{})) {}
 
 Qwen3TTSOnnxModelBase::~Qwen3TTSOnnxModelBase() = default;
@@ -477,12 +502,112 @@ CloneResult Qwen3TTSOnnxModelBase::GenerateAudioFromPrompt(const CloneInputs& pr
 
 CloneResult Qwen3TTSOnnxModelBase::GenerateAudioFromPrompt(const CloneInputs& prompt,
                                                            const GenerationOptions& options,
-                                                           std::mt19937_64* rng) {
+                                                           Pcg64* rng) {
   return pipeline_.Run(prompt, MakeRuntimeConfig(options), rng);
 }
 
+CloneResult Qwen3TTSOnnxModelBase::GenerateAudioChunksFromPrompt(
+    const CloneInputs& prompt,
+    const GenerationOptions& options,
+    int64_t audio_chunk_frames,
+    int64_t left_context_frames,
+    Pcg64* rng,
+    const AudioChunkEmitter& emit_chunk) {
+  if (audio_chunk_frames <= 0) throw std::invalid_argument("audio_chunk_frames must be positive");
+  if (left_context_frames < 0) throw std::invalid_argument("left_context_frames must be non-negative");
+
+  const auto runtime = MakeRuntimeConfig(options);
+  SamplingOptions sampling;
+  sampling.do_sample = runtime.do_sample;
+  sampling.top_k = runtime.top_k;
+  sampling.top_p = runtime.top_p;
+  sampling.temperature = runtime.temperature;
+  sampling.repetition_penalty = runtime.repetition_penalty;
+  sampling.eos_token_id = runtime.eos_token_id;
+  sampling.vocab_size = runtime.vocab_size;
+  sampling.first_codebook_mask_tail = runtime.first_codebook_mask_tail;
+  sampling.min_new_tokens = runtime.min_new_tokens;
+  sampling.seed = runtime.seed;
+  Pcg64 owned_rng(runtime.seed);
+  Pcg64* active_rng = rng == nullptr ? &owned_rng : rng;
+  MainTokenSampler sampler(sampling, active_rng);
+
+  auto state = pipeline_.RunPrefill(prompt);
+  const int64_t max_codec_frames = std::max<int64_t>(runtime.max_new_tokens - 1, 1);
+  std::vector<int64_t> generated_first_tokens;
+  std::vector<int64_t> frames;
+  frames.reserve(static_cast<size_t>(max_codec_frames * runtime.num_code_groups));
+  int64_t decoded_generated_frames = 0;
+
+  CloneResult summary;
+  summary.sample_rate = runtime.audio_sample_rate;
+  summary.stopped = false;
+  summary.stop_reason = "max_new_tokens";
+
+  auto generated_frame_count = [&]() {
+    return static_cast<int64_t>(frames.size()) / runtime.num_code_groups;
+  };
+
+  auto emit_available = [&](bool final) {
+    const int64_t available_frames = generated_frame_count();
+    if (available_frames <= decoded_generated_frames) return;
+
+    const Int64Tensor generated_codes = pipeline_.MakeGeneratedCodes(frames);
+    const Int64Tensor full_codes = ConcatCodesBatch1(prompt.ref_code, generated_codes);
+    const int64_t reference_frames = prompt.ref_code.shape()[1];
+    const int64_t decode_start = reference_frames + decoded_generated_frames;
+    const int64_t decode_end = reference_frames + available_frames;
+    const int64_t context = std::min<int64_t>(left_context_frames, decode_start);
+    const int64_t input_start = decode_start - context;
+    const Int64Tensor code_chunk = SliceCodes(full_codes, input_start, decode_end);
+    FloatTensor decoded = pipeline_.DecodeAudioChunk(code_chunk, context);
+    const int64_t expected_samples = (decode_end - decode_start) * runtime.decode_upsample_rate;
+    if (static_cast<int64_t>(decoded.size()) < expected_samples) {
+      throw std::runtime_error("tokenizer decode chunk returned fewer samples than expected");
+    }
+    const auto begin = decoded.values().end() - static_cast<std::ptrdiff_t>(expected_samples);
+    std::vector<float> audio_values(begin, decoded.values().end());
+
+    CloneResult chunk;
+    chunk.generated_codes = generated_codes;
+    chunk.audio = FloatTensor({expected_samples}, std::move(audio_values));
+    chunk.sample_rate = runtime.audio_sample_rate;
+    chunk.stopped = final && summary.stopped;
+    chunk.stop_reason = final ? summary.stop_reason : "chunk";
+    decoded_generated_frames = available_frames;
+    if (emit_chunk) emit_chunk(std::move(chunk));
+  };
+
+  for (int64_t step = 0; step < max_codec_frames; ++step) {
+    const int64_t first_token = sampler.Sample(state.logits, generated_first_tokens);
+    if (first_token == runtime.eos_token_id) {
+      summary.stopped = true;
+      summary.stop_reason = "eos";
+      break;
+    }
+
+    FloatTensor text_embed = pipeline_.TextEmbedForStep(prompt, step);
+    auto decoded = pipeline_.RunDecodeStep(std::move(state), first_token, text_embed, active_rng);
+    state = std::move(decoded.state);
+    generated_first_tokens.push_back(first_token);
+    const auto& row = decoded.codebook_tokens.values();
+    if (static_cast<int64_t>(row.size()) != runtime.num_code_groups) {
+      throw std::runtime_error("sub_talker_sample returned unexpected codebook token count");
+    }
+    frames.insert(frames.end(), row.begin(), row.end());
+
+    if (generated_frame_count() - decoded_generated_frames >= audio_chunk_frames) {
+      emit_available(false);
+    }
+  }
+
+  emit_available(true);
+  summary.generated_codes = pipeline_.MakeGeneratedCodes(frames);
+  return summary;
+}
+
 std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
-    const std::vector<std::string>& text_deltas,
+    const TextDeltaSource& text_delta_source,
     const SegmentStreamOptions& options,
     const StreamingPromptBuilder& prompt_builder) {
   if (options.audio_chunk_frames <= 0) throw std::invalid_argument("audio_chunk_frames must be positive");
@@ -521,7 +646,7 @@ std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
   sampling.min_new_tokens = runtime.min_new_tokens;
   sampling.seed = runtime.seed;
 
-  std::mt19937_64 stream_rng(runtime.seed);
+  Pcg64 stream_rng(runtime.seed);
   MainTokenSampler sampler(sampling, &stream_rng);
   StreamingTextBuffer text_buffer(options.min_text_chunk_chars, options.max_text_chunk_chars);
   std::deque<FloatTensor> text_queue;
@@ -532,6 +657,9 @@ std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
   FloatTensor tts_pad_embed;
   FloatTensor tts_eos_embed;
   std::vector<CloneResult> outputs;
+  bool pending_kv_reprompt = false;
+  int64_t pending_kv_reprompt_len = -1;
+  std::optional<std::string> deferred_text_segment;
 
   auto debug_log = [&](const std::string& message) {
     if (options.debug_stream) {
@@ -546,11 +674,6 @@ std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
     for (int64_t i = 0; i < embeds.shape()[1]; ++i) {
       text_queue.push_back(SliceAxis1(embeds, i, i + 1));
     }
-  };
-
-  auto append_segment_text = [&](const std::string& segment) {
-    const auto embeds = TargetTextEmbeds(segment);
-    extend_sequence(embeds);
   };
 
   auto make_codes_from_flat = [&](const std::vector<int64_t>& frames) {
@@ -629,7 +752,8 @@ std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
     chunk.stopped = bool(final && state->finished);
     chunk.stop_reason = final ? state->stop_reason : "chunk";
     audio_buffer->decoded_generated_frames = visible_end;
-    outputs.push_back(std::move(chunk));
+    if (options.audio_chunk_callback) options.audio_chunk_callback(chunk);
+    if (options.collect_output_chunks) outputs.push_back(std::move(chunk));
     return true;
   };
 
@@ -668,7 +792,7 @@ std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
       return false;
     }
 
-    auto decoded = pipeline_.RunDecodeStep(std::move(state->talker), first_token, text_embed);
+    auto decoded = pipeline_.RunDecodeStep(std::move(state->talker), first_token, text_embed, &stream_rng);
     const auto& row = decoded.codebook_tokens.values();
     if (static_cast<int64_t>(row.size()) != ids_.num_code_groups) {
       throw std::runtime_error("sub_talker_sample returned unexpected codebook token count");
@@ -729,65 +853,139 @@ std::vector<CloneResult> Qwen3TTSOnnxModelBase::RunContinuousStream(
     save_anchor(segment, capture_codes(start_frame));
   };
 
+  auto mark_pending_kv_reprompt_after_segment = [&](const std::string& source) {
+    if (!state || options.max_kv_cache_len < 0) return;
+    if (source != "initial" && source != "text" && source != "reprompt") return;
+    const int64_t current_len = state->talker.past_len;
+    if (current_len <= options.max_kv_cache_len) return;
+    pending_kv_reprompt = true;
+    pending_kv_reprompt_len = current_len;
+    debug_log("anchor.pending reason=kv_cache_len_exceeded_after_segment kv_len=" +
+              std::to_string(current_len) +
+              " max_kv_cache_len=" + std::to_string(options.max_kv_cache_len));
+  };
+
   auto start_iter = [&](const std::string& initial_text,
                         bool include_initial_eos,
                         const std::string& anchor_text,
-                        const Int64Tensor& anchor_code) {
-    debug_log("segment.begin chars=" + std::to_string(Utf8CharCount(initial_text)) +
+                        const Int64Tensor& anchor_code,
+                        const std::string& source) {
+    debug_log("segment.begin source=" + source +
+              " chars=" + std::to_string(Utf8CharCount(initial_text)) +
               " include_initial_eos=" + std::to_string(include_initial_eos ? 1 : 0) +
               " anchor_frames=" + std::to_string(anchor_code.shape().size() == 3 ? anchor_code.shape()[1] : 0));
     start_state(initial_text, include_initial_eos, anchor_text, anchor_code);
     consume_pending(include_initial_eos);
     maybe_save_anchor(initial_text, 0);
-    debug_log("segment.end kv_len=" + std::to_string(state ? state->talker.past_len : 0));
+    debug_log("segment.end source=" + source +
+              " kv_len=" + std::to_string(state ? state->talker.past_len : 0));
+    mark_pending_kv_reprompt_after_segment(source);
   };
 
   auto finish_current_branch_for_reprompt = [&]() {
     if (!state) return;
-    if (!state->finished) {
-      if (tts_eos_embed.empty()) throw std::runtime_error("streaming session is missing tts_eos_embed");
-      text_queue.push_back(tts_eos_embed);
-      consume_pending(false);
-      drain_to_eos(options.max_tts_pad_steps);
-    }
+    // 与 Python StreamingSessionBase 一致：旧 branch 已生成的 codec 只做音频
+    // flush，不额外注入 tts_eos，也不 drain tts_pad。reprompt 是上下文切换，
+    // 不是人为制造一次句子结束。
     flush_audio();
   };
 
-  auto should_reprompt = [&]() {
-    return state && options.max_kv_cache_len > 0 && state->talker.past_len > options.max_kv_cache_len;
-  };
-
-  auto consume_text_segment = [&](const std::string& segment, bool allow_reprompt) {
+  auto consume_text_segment = [&](const std::string& segment, const std::string& source) {
     if (!state) {
-      start_iter(segment, false, "", EmptyCodes());
+      start_iter(segment, false, "", EmptyCodes(), "initial");
       return;
     }
-    if (allow_reprompt && should_reprompt()) {
-      debug_log("anchor.reprompt kv_len=" + std::to_string(state ? state->talker.past_len : 0) +
-                " max_kv_cache_len=" + std::to_string(options.max_kv_cache_len));
+
+    const FloatTensor segment_embeds = TargetTextEmbeds(segment);
+    const int64_t segment_steps = segment_embeds.shape()[1];
+    const int64_t generated_frames = static_cast<int64_t>(state->frames.size()) / ids_.num_code_groups;
+    const int64_t remaining_frames = std::max<int64_t>(0, state->max_codec_frames - generated_frames);
+
+    bool should_reprompt = false;
+    std::string reason;
+    if (source == "text" && pending_kv_reprompt) {
+      should_reprompt = true;
+      reason = "pending_kv_cache_len_exceeded";
+      pending_kv_reprompt = false;
+      pending_kv_reprompt_len = -1;
+    } else if ((source == "text" || source == "tail") && segment_steps > 0) {
+      if (state->finished) {
+        should_reprompt = true;
+        reason = "state_finished";
+      } else if (segment_steps > remaining_frames) {
+        should_reprompt = true;
+        reason = "max_new_tokens_exceeded";
+      }
+    }
+
+    if (should_reprompt) {
+      debug_log("anchor.reprompt reason=" + reason +
+                " kv_len=" + std::to_string(state ? state->talker.past_len : 0) +
+                " segment_steps=" + std::to_string(segment_steps) +
+                " remaining_frames=" + std::to_string(remaining_frames));
       finish_current_branch_for_reprompt();
       auto [anchor_text, anchor_code] = combined_anchor();
-      start_iter(segment, false, anchor_text, anchor_code);
+      start_iter(segment, false, anchor_text, anchor_code, "reprompt");
       return;
     }
+
+    debug_log("segment.begin source=" + source +
+              " chars=" + std::to_string(Utf8CharCount(segment)) +
+              " kv_len=" + std::to_string(state->talker.past_len));
     const int64_t start_frame = static_cast<int64_t>(state->frames.size()) / ids_.num_code_groups;
-    append_segment_text(segment);
+    extend_sequence(segment_embeds);
     consume_pending(false);
     maybe_save_anchor(segment, start_frame);
+    debug_log("segment.end source=" + source +
+              " kv_len=" + std::to_string(state ? state->talker.past_len : 0));
+    if (source == "text") mark_pending_kv_reprompt_after_segment(source);
   };
 
-  for (const auto& delta : text_deltas) {
-    for (const auto& segment : text_buffer.Push(delta)) {
-      if (!segment.empty()) consume_text_segment(segment, true);
+  size_t delta_index = 0;
+  while (true) {
+    std::optional<std::string> delta = text_delta_source();
+    if (!delta) break;
+    if (options.text_delta_callback) options.text_delta_callback(delta_index, *delta);
+    for (const auto& segment : text_buffer.Push(*delta)) {
+      if (segment.empty()) continue;
+
+      // pending 后保留一个正文段作为 lookahead。只有又出现了一个正文段，
+      // 才能确定 deferred 不是全文结尾，并在它之前执行 anchor reprompt。
+      if (deferred_text_segment) {
+        const std::string deferred = std::move(*deferred_text_segment);
+        deferred_text_segment.reset();
+        consume_text_segment(deferred, "text");
+      }
+
+      if (!state) {
+        start_iter(segment, false, "", EmptyCodes(), "initial");
+      } else if (pending_kv_reprompt) {
+        deferred_text_segment = segment;
+        debug_log("anchor.defer_next_segment chars=" + std::to_string(Utf8CharCount(segment)) +
+                  " pending_kv_len=" + std::to_string(pending_kv_reprompt_len));
+      } else {
+        consume_text_segment(segment, "text");
+      }
     }
+    ++delta_index;
   }
+  if (options.text_end_callback) options.text_end_callback();
 
   std::string tail;
+  if (deferred_text_segment) {
+    tail += *deferred_text_segment;
+    deferred_text_segment.reset();
+  }
   for (const auto& item : text_buffer.Finish()) tail += item;
   if (!state) {
-    start_iter(tail, true, "", EmptyCodes());
+    start_iter(tail, true, "", EmptyCodes(), "initial+tts_eos");
   } else {
-    if (!tail.empty()) consume_text_segment(tail, false);
+    if (!tail.empty()) consume_text_segment(tail, "tail");
+    if (pending_kv_reprompt) {
+      debug_log("anchor.pending_skip_at_end pending_kv_len=" + std::to_string(pending_kv_reprompt_len));
+      pending_kv_reprompt = false;
+      pending_kv_reprompt_len = -1;
+    }
     if (!state->finished) {
       if (tts_eos_embed.empty()) throw std::runtime_error("streaming session is missing tts_eos_embed");
       text_queue.push_back(tts_eos_embed);
@@ -806,8 +1004,6 @@ std::vector<std::pair<std::string, double>> Qwen3TTSOnnxModelBase::SessionLoadTi
       {"text_project", text_project_.LoadSeconds()},
       {"codec_embed", codec_embed_.LoadSeconds()},
   };
-  if (tokenizer_encode_) timings.push_back({"tokenizer_encode", tokenizer_encode_->LoadSeconds()});
-  if (speaker_encoder_) timings.push_back({"speaker_encoder", speaker_encoder_->LoadSeconds()});
   for (const auto& item : pipeline_.SessionLoadTimings()) timings.push_back(item);
   return timings;
 }
@@ -887,51 +1083,32 @@ FloatTensor Qwen3TTSOnnxModelBase::RefCodeEmbed(const Int64Tensor& ref_code) con
   const auto codes = ShapeCodes(ref_code);
   if (codes.shape()[1] <= 0) throw std::invalid_argument("ref_code_embed requires at least one frame");
   std::unordered_map<std::string, Ort::Value> feed;
-  feed.emplace("token_ids", codec_embed_.MakeInt64Input(RowTensor({ids_.codec_bos_id})));
+  // Ort::Value 只借用输入 tensor 的内存；dummy token 必须活到 RunIo 完成，
+  // 不能把 RowTensor 临时对象直接传给 MakeInt64Input。
+  const auto dummy_token = RowTensor({ids_.codec_bos_id});
+  feed.emplace("token_ids", codec_embed_.MakeInt64Input(dummy_token));
   feed.emplace("ref_code", codec_embed_.MakeInt64Input(codes));
   auto outputs = codec_embed_.RunIo(feed, {"ref_code_embed"}, {});
   auto output = codec_embed_.CopyFloatTensor(outputs[0]);
   return ReshapeFloat(output, {1, codes.shape()[1], ids_.hidden_size});
 }
 
-OrtRunner& Qwen3TTSOnnxModelBase::TokenizerEncodeRunner() const {
-  if (!tokenizer_encode_) {
-    tokenizer_encode_ = std::make_unique<OrtRunner>(
-        const_cast<Ort::Env&>(env_),
-        OrtRunnerOptions{config_.onnx_dir / "tokenizer" / "tokenizer12hz_encode.onnx",
-                         config_.use_cuda, config_.cuda_device_id});
-  }
-  return *tokenizer_encode_;
-}
-
-OrtRunner& Qwen3TTSOnnxModelBase::SpeakerEncoderRunner() const {
-  if (!speaker_encoder_) {
-    speaker_encoder_ = std::make_unique<OrtRunner>(
-        const_cast<Ort::Env&>(env_),
-        OrtRunnerOptions{config_.onnx_dir / "speaker_encoder" / "speaker_encoder.onnx",
-                         config_.use_cuda, config_.cuda_device_id});
-  }
-  return *speaker_encoder_;
-}
-
-Int64Tensor Qwen3TTSOnnxModelBase::EncodeReferenceAudioFile(const std::filesystem::path& path) const {
+Int64Tensor BaseQwen3TTSOnnxModel::EncodeReferenceAudioFile(const std::filesystem::path& path) const {
   auto audio = LoadAudioMono(path, static_cast<int>(ids_.audio_sample_rate));
   FloatTensor input({1, static_cast<int64_t>(audio.samples.size())}, audio.samples);
-  auto& runner = TokenizerEncodeRunner();
   std::unordered_map<std::string, Ort::Value> feed;
-  feed.emplace("audio", runner.MakeFloatInput(input, "audio"));
-  auto outputs = runner.RunIo(feed, {"codes"}, {});
-  return ShapeCodes(runner.CopyInt64Tensor(outputs[0]));
+  feed.emplace("audio", tokenizer_encode_.MakeFloatInput(input, "audio"));
+  auto outputs = tokenizer_encode_.RunIo(feed, {"codes"}, {});
+  return ShapeCodes(tokenizer_encode_.CopyInt64Tensor(outputs[0]));
 }
 
-FloatTensor Qwen3TTSOnnxModelBase::EncodeSpeakerEmbeddingFile(const std::filesystem::path& path) const {
+FloatTensor BaseQwen3TTSOnnxModel::EncodeSpeakerEmbeddingFile(const std::filesystem::path& path) const {
   auto audio = LoadAudioMono(path, static_cast<int>(ids_.audio_sample_rate));
   auto mel = MelSpectrogram(audio.samples, static_cast<int>(ids_.audio_sample_rate));
-  auto& runner = SpeakerEncoderRunner();
   std::unordered_map<std::string, Ort::Value> feed;
-  feed.emplace("mel", runner.MakeFloatInput(mel, "mel"));
-  auto outputs = runner.RunIo(feed, {"speaker_embedding"}, {});
-  auto speaker = runner.CopyFloatTensor(outputs[0]);
+  feed.emplace("mel", speaker_encoder_.MakeFloatInput(mel, "mel"));
+  auto outputs = speaker_encoder_.RunIo(feed, {"speaker_embedding"}, {});
+  auto speaker = speaker_encoder_.CopyFloatTensor(outputs[0]);
   if (speaker.shape().size() == 2 && speaker.shape()[0] == 1) return ReshapeFloat(speaker, {1, 1, speaker.shape()[1]});
   if (speaker.shape().size() == 3) return speaker;
   return ReshapeFloat(speaker, {1, 1, static_cast<int64_t>(speaker.size())});
@@ -1126,18 +1303,24 @@ CloneInputs Qwen3TTSOnnxModelBase::BuildStreamingConditionedPrompt(const std::st
 
   if (anchor_code_len > 0) {
     const auto anchor_text_ids = TargetTextIds(anchor_text);
-    if (anchor_text_ids.shape()[1] > 0) {
-      const auto anchor_text_embed = TextProject(anchor_text_ids);
-      const auto codec_pad = CodecEmbed(FullInt64({1, anchor_text_embed.shape()[1]}, ids_.codec_pad_id));
-      talker_input = ConcatAxis1({talker_input, Add(anchor_text_embed, codec_pad)});
-    }
-
+    FloatTensor anchor_text_embed = anchor_text_ids.shape()[1]
+                                        ? TextProject(anchor_text_ids)
+                                        : FloatTensor({1, 0, ids_.hidden_size});
     const auto codec_bos = CodecEmbed(RowTensor({ids_.codec_bos_id}));
     const auto anchor_codec_embed = RefCodeEmbed(normalized_anchor_code);
     initial_codec_embed = SliceAxis1(anchor_codec_embed, anchor_codec_embed.shape()[1] - 1, anchor_codec_embed.shape()[1]);
-    const auto codec_side = Add(ConcatAxis1({codec_bos, anchor_codec_embed}),
-                                RepeatAxis1(tts_pad_embed, anchor_code_len + 1));
-    talker_input = ConcatAxis1({talker_input, codec_side});
+    const auto codec_side = ConcatAxis1({codec_bos, anchor_codec_embed});
+
+    // 与 Python _build_streaming_conditioned_prompt 以及 Base ICL 一致：
+    // anchor 文本和 codec 必须按时间位置相加，不能先后串联。较短的文本侧
+    // 用 tts_pad 补齐；联合分词若让文本侧略长，只保留可与 codec 对齐的部分。
+    if (anchor_text_embed.shape()[1] < codec_side.shape()[1]) {
+      anchor_text_embed = ConcatAxis1(
+          {anchor_text_embed, RepeatAxis1(tts_pad_embed, codec_side.shape()[1] - anchor_text_embed.shape()[1])});
+    } else if (anchor_text_embed.shape()[1] > codec_side.shape()[1]) {
+      anchor_text_embed = SliceAxis1(anchor_text_embed, 0, codec_side.shape()[1]);
+    }
+    talker_input = ConcatAxis1({talker_input, Add(anchor_text_embed, codec_side)});
     ref_code_for_audio = normalized_anchor_code;
   }
 
@@ -1170,7 +1353,19 @@ CloneInputs Qwen3TTSOnnxModelBase::BuildStreamingConditionedPrompt(const std::st
 }
 
 BaseQwen3TTSOnnxModel::BaseQwen3TTSOnnxModel(Qwen3TTSModelConfig config)
-    : Qwen3TTSOnnxModelBase(std::move(config)) {}
+    : Qwen3TTSOnnxModelBase(std::move(config)),
+      // 参考条件 encoder 固定走 CPU，且必须在构造阶段一次性加载。
+      tokenizer_encode_(env_, OrtRunnerOptions{config_.onnx_dir / "tokenizer" / "tokenizer12hz_encode.onnx",
+                                               false, config_.cuda_device_id}),
+      speaker_encoder_(env_, OrtRunnerOptions{config_.onnx_dir / "speaker_encoder" / "speaker_encoder.onnx",
+                                              false, config_.cuda_device_id}) {}
+
+std::vector<std::pair<std::string, double>> BaseQwen3TTSOnnxModel::SessionLoadTimings() const {
+  auto timings = Qwen3TTSOnnxModelBase::SessionLoadTimings();
+  timings.push_back({"tokenizer_encode", tokenizer_encode_.LoadSeconds()});
+  timings.push_back({"speaker_encoder", speaker_encoder_.LoadSeconds()});
+  return timings;
+}
 
 CloneInputs BaseQwen3TTSOnnxModel::BuildClonePrompt(const std::string& text,
                                                     const std::string& language,
@@ -1256,19 +1451,28 @@ CloneInputs BaseQwen3TTSOnnxModel::BuildCloneStreamingPrompt(const std::string& 
       BuildTalkerPrefix(input_id, language, ref_spk_embedding);
 
   const auto target_ids = SliceAxis1(input_id, 3, input_id.shape()[1] - 5);
-  FloatTensor trailing_text_hidden =
+  FloatTensor target_text_hidden =
       target_ids.shape()[1] ? TextProject(target_ids) : FloatTensor({1, 0, ids_.hidden_size});
   if (include_initial_eos) {
-    trailing_text_hidden = ConcatAxis1({trailing_text_hidden, tts_eos_embed});
+    target_text_hidden = ConcatAxis1({target_text_hidden, tts_eos_embed});
   }
-  if (trailing_text_hidden.shape()[1] == 0) {
+  if (target_text_hidden.shape()[1] == 0) {
     throw std::invalid_argument("streaming prompt requires initial_text or include_initial_eos=true");
   }
+
+  // 与 Python BaseVoiceClonePromptBuilder.build_streaming 的 embedding 路径一致：
+  // 第一个目标文本 embedding 必须与 codec 初始 embedding 一起进入 prefill。
+  // decode 阶段从第二个目标文本 embedding 开始消费；否则首帧 codec 的文本条件
+  // 会整体错后一帧，最明显的表现就是流式音频开头出现异常噪声。
+  const auto initial_codec_embed =
+      SliceAxis1(codec_input, codec_input.shape()[1] - 1, codec_input.shape()[1]);
+  const auto first_text_embed = SliceAxis1(target_text_hidden, 0, 1);
+  talker_input = ConcatAxis1({talker_input, Add(first_text_embed, initial_codec_embed)});
 
   CloneInputs prompt;
   prompt.inputs_embeds = std::move(talker_input);
   prompt.attention_mask = OnesMask(prompt.inputs_embeds.shape()[1]);
-  prompt.trailing_text_hidden = std::move(trailing_text_hidden);
+  prompt.trailing_text_hidden = SliceAxis1(target_text_hidden, 1, target_text_hidden.shape()[1]);
   prompt.tts_pad_embed = std::move(tts_pad_embed);
   prompt.tts_eos_embed = std::move(tts_eos_embed);
   prompt.ref_code = EmptyCodes();
@@ -1290,10 +1494,23 @@ std::vector<CloneResult> BaseQwen3TTSOnnxModel::StreamCloneAudioFromReference(
     const VoiceCloneReference& reference,
     const std::string& language,
     const SegmentStreamOptions& options) {
+  size_t delta_index = 0;
+  TextDeltaSource source = [&]() -> std::optional<std::string> {
+    if (delta_index >= text_deltas.size()) return std::nullopt;
+    return text_deltas[delta_index++];
+  };
+  return StreamCloneAudioFromReference(source, reference, language, options);
+}
+
+std::vector<CloneResult> BaseQwen3TTSOnnxModel::StreamCloneAudioFromReference(
+    const TextDeltaSource& text_delta_source,
+    const VoiceCloneReference& reference,
+    const std::string& language,
+    const SegmentStreamOptions& options) {
   const auto speaker = EncodeSpeakerEmbeddingFile(reference.audio_path);
   if (options.context_mode == StreamContextMode::kSpeakerEmbedding) {
     return RunContinuousStream(
-        text_deltas, options,
+        text_delta_source, options,
         [&](const std::string& initial_text,
             bool include_initial_eos,
             const std::string&,
@@ -1303,9 +1520,8 @@ std::vector<CloneResult> BaseQwen3TTSOnnxModel::StreamCloneAudioFromReference(
   }
 
   const auto base_ref_code = EncodeReferenceAudioFile(reference.audio_path);
-
   return RunSegmentStream(
-      *this, text_deltas, options,
+      *this, text_delta_source, options,
       [&](const std::string& segment, const std::string& anchor_text, const Int64Tensor& anchor_code) {
         Int64Tensor ref_code = base_ref_code;
         if (HasFrames(anchor_code)) {
@@ -1404,8 +1620,21 @@ std::vector<CloneResult> CustomQwen3TTSOnnxModel::StreamCustomVoice(const std::v
                                                                     const std::string& language,
                                                                     const std::string& instruct,
                                                                     const SegmentStreamOptions& options) {
+  size_t delta_index = 0;
+  TextDeltaSource source = [&]() -> std::optional<std::string> {
+    if (delta_index >= text_deltas.size()) return std::nullopt;
+    return text_deltas[delta_index++];
+  };
+  return StreamCustomVoice(source, speaker, language, instruct, options);
+}
+
+std::vector<CloneResult> CustomQwen3TTSOnnxModel::StreamCustomVoice(const TextDeltaSource& text_delta_source,
+                                                                    const std::string& speaker,
+                                                                    const std::string& language,
+                                                                    const std::string& instruct,
+                                                                    const SegmentStreamOptions& options) {
   return RunContinuousStream(
-      text_deltas, options,
+      text_delta_source, options,
       [&](const std::string& initial_text,
           bool include_initial_eos,
           const std::string& anchor_text,
@@ -1453,8 +1682,20 @@ std::vector<CloneResult> DesignQwen3TTSOnnxModel::StreamVoiceDesign(const std::v
                                                                     const std::string& instruct,
                                                                     const std::string& language,
                                                                     const SegmentStreamOptions& options) {
+  size_t delta_index = 0;
+  TextDeltaSource source = [&]() -> std::optional<std::string> {
+    if (delta_index >= text_deltas.size()) return std::nullopt;
+    return text_deltas[delta_index++];
+  };
+  return StreamVoiceDesign(source, instruct, language, options);
+}
+
+std::vector<CloneResult> DesignQwen3TTSOnnxModel::StreamVoiceDesign(const TextDeltaSource& text_delta_source,
+                                                                    const std::string& instruct,
+                                                                    const std::string& language,
+                                                                    const SegmentStreamOptions& options) {
   return RunContinuousStream(
-      text_deltas, options,
+      text_delta_source, options,
       [&](const std::string& initial_text,
           bool include_initial_eos,
           const std::string& anchor_text,

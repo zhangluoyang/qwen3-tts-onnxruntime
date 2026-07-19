@@ -139,13 +139,15 @@ ProductCloneRuntime::ProductCloneRuntime(ProductCloneConfig config)
       env_(ORT_LOGGING_LEVEL_WARNING, "qwen3tts_product_clone_cpp"),
       tokenizer_(config_.model_dir),
       text_project_(env_, OrtRunnerOptions{config_.onnx_dir / "text_project" / "text_project.onnx",
-                                           config_.use_cuda, config_.cuda_device_id}),
+                                           false, config_.cuda_device_id}),
       codec_embed_(env_, OrtRunnerOptions{config_.onnx_dir / "codec_embed" / "codec_embed.onnx",
-                                          config_.use_cuda, config_.cuda_device_id}),
+                                          false, config_.cuda_device_id}),
+      // 参考 codec 是 ICL prompt 的离散条件。这个一次性 FP16 encoder 固定走
+      // CPU，避免 CUDA EP 量化出与 Python 不一致的 code；主生成和音频解码仍走 GPU。
       tokenizer_encode_(env_, OrtRunnerOptions{config_.onnx_dir / "tokenizer" / "tokenizer12hz_encode.onnx",
-                                               config_.use_cuda, config_.cuda_device_id}),
+                                               false, config_.cuda_device_id}),
       speaker_encoder_(env_, OrtRunnerOptions{config_.onnx_dir / "speaker_encoder" / "speaker_encoder.onnx",
-                                              config_.use_cuda, config_.cuda_device_id}),
+                                              false, config_.cuda_device_id}),
       pipeline_(MakeCloneRuntimeConfig()) {}
 
 ProductCloneRuntime::ModelIds ProductCloneRuntime::LoadModelIds(const std::filesystem::path& model_dir) {

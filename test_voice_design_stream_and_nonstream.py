@@ -44,11 +44,15 @@ STREAM_TEXT_DELTAS = [
 ]
 
 STREAM_TEXT = "".join(STREAM_TEXT_DELTAS)
-DEBUG_STREAM = True
+DEBUG_STREAM = os.environ.get("QWEN3TTS_DEBUG_STREAM", "0").strip().lower() in {"1", "true", "yes", "on"}
+STREAM_LOG = os.environ.get("QWEN3TTS_STREAM_LOG", "0").strip().lower() in {"1", "true", "yes", "on"}
+SAVE_STREAM_CHUNKS = os.environ.get("QWEN3TTS_SAVE_STREAM_CHUNKS", "0").strip().lower() in {"1", "true", "yes", "on"}
 KV_ANCHOR_SEGMENT_COUNT = 3
 PINNED_ANCHOR_SEGMENT_COUNT = 1
 MIN_TEXT_CHUNK_CHARS = 16
 MAX_TEXT_CHUNK_CHARS = 64
+AUDIO_CHUNK_FRAMES = int(os.environ.get("QWEN3TTS_AUDIO_CHUNK_FRAMES", "24"))
+TEXT_DELTA_INTERVAL_SECONDS = float(os.environ.get("QWEN3TTS_TEXT_DELTA_INTERVAL_SECONDS", "0.05"))
 
 
 def resolve_model_dir() -> str:
@@ -67,21 +71,84 @@ def save_audio(path: Path, audio: np.ndarray, sample_rate: int) -> None:
     print(f"saved={path} samples={audio.size} peak={peak:.6f} mean_abs={mean_abs:.6f}")
 
 
-def concat_stream_chunks(chunks, segment_dir: Path | None = None) -> tuple[np.ndarray, int]:
-    audio_parts = []
-    sample_rate = 24000
-    if segment_dir is not None:
-        segment_dir.mkdir(parents=True, exist_ok=True)
-    for index, chunk in enumerate(chunks):
-        if chunk.audio.size:
+def run_realtime_stream(
+    session,
+    text_deltas,
+    output_path: Path,
+    chunk_dir: Path | None = None,
+    request_started_at: float | None = None,
+    stream_log: bool = False,
+) -> None:
+    """模拟实时文本源，并在每个音频 chunk 产生时立刻写出。"""
+    request_started_at = time.perf_counter() if request_started_at is None else request_started_at
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if chunk_dir is not None:
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        for stale_chunk in chunk_dir.glob("chunk_*.wav"):
+            stale_chunk.unlink()
+    writer = None
+    sample_rate = None
+    chunk_index = 0
+    total_samples = 0
+    first_audio_at = None
+    previous_audio_at = None
+
+    def consume_audio(chunks) -> None:
+        nonlocal writer, sample_rate, chunk_index, total_samples, first_audio_at, previous_audio_at
+        for chunk in chunks:
+            if not chunk.audio.size:
+                continue
+            now = time.perf_counter()
             audio = np.asarray(chunk.audio, dtype=np.float32).reshape(-1)
-            audio_parts.append(audio)
-            sample_rate = int(chunk.sample_rate)
-            if segment_dir is not None:
-                save_audio(segment_dir / f"segment_{index:02d}.wav", audio, sample_rate)
-    if not audio_parts:
-        return np.zeros((0,), dtype=np.float32), sample_rate
-    return np.concatenate(audio_parts), sample_rate
+            chunk_sample_rate = int(chunk.sample_rate)
+            if writer is None:
+                sample_rate = chunk_sample_rate
+                writer = sf.SoundFile(
+                    str(output_path), mode="w", samplerate=sample_rate, channels=1, subtype="PCM_16"
+                )
+            elif chunk_sample_rate != sample_rate:
+                raise RuntimeError(f"stream sample rate changed: {sample_rate} -> {chunk_sample_rate}")
+            writer.write(audio)
+            writer.flush()
+            total_samples += int(audio.size)
+            if first_audio_at is None:
+                first_audio_at = now
+            gap = 0.0 if previous_audio_at is None else now - previous_audio_at
+            previous_audio_at = now
+            if chunk_dir is not None:
+                sf.write(chunk_dir / f"chunk_{chunk_index:02d}.wav", audio, sample_rate)
+            if stream_log:
+                print(
+                    f"[audio] chunk={chunk_index:02d} samples={audio.size} "
+                    f"audio_seconds={audio.size / sample_rate:.3f} "
+                    f"ready_at={now - request_started_at:.3f}s gap={gap:.3f}s",
+                    flush=True,
+                )
+            chunk_index += 1
+
+    try:
+        for delta_index, delta in enumerate(text_deltas):
+            if delta_index and TEXT_DELTA_INTERVAL_SECONDS > 0:
+                time.sleep(TEXT_DELTA_INTERVAL_SECONDS)
+            if stream_log:
+                print(f"[text] delta={delta_index:02d} arrived={delta!r}", flush=True)
+            consume_audio(session.push_text_iter(delta))
+        if stream_log:
+            print("[text] end", flush=True)
+        consume_audio(session.end_text_iter())
+    finally:
+        if writer is not None:
+            writer.close()
+
+    if first_audio_at is None or sample_rate is None:
+        raise RuntimeError("stream ended without producing audio")
+    elapsed = time.perf_counter() - request_started_at
+    print(
+        f"saved={output_path} chunks={chunk_index} samples={total_samples} "
+        f"audio_seconds={total_samples / sample_rate:.3f} "
+        f"ttfa={first_audio_at - request_started_at:.3f}s elapsed={elapsed:.3f}s",
+        flush=True,
+    )
 
 
 def main() -> None:
@@ -91,17 +158,14 @@ def main() -> None:
         onnx_dir=ONNX_DIR,
         dtype=np.float16,
     )
-    start = time.time()
     nonstream = model.generate_voice_design(
         text=STREAM_TEXT,
         instruct=INSTRUCT,
         language=LANGUAGE
     )
     save_audio(OUTPUT_DIR / "voice_design_nonstream.wav", nonstream.audio, nonstream.sample_rate)
-    print(time.time() - start)
-    start = time.time()
-    stream_chunks = model.stream_voice_design(
-        STREAM_TEXT_DELTAS,
+    start = time.perf_counter()
+    session = model.create_voice_design_stream(
         instruct=INSTRUCT,
         language=LANGUAGE,
         max_kv_cache_len=256,
@@ -109,11 +173,19 @@ def main() -> None:
         pinned_anchor_segment_count=PINNED_ANCHOR_SEGMENT_COUNT,
         min_text_chunk_chars=MIN_TEXT_CHUNK_CHARS,
         max_text_chunk_chars=MAX_TEXT_CHUNK_CHARS,
+        audio_chunk_frames=AUDIO_CHUNK_FRAMES,
+        seed=1234,
         debug_stream=DEBUG_STREAM,
     )
-    stream_audio, stream_sr = concat_stream_chunks(stream_chunks, OUTPUT_DIR / "voice_design_stream_segments")
-    save_audio(OUTPUT_DIR / "voice_design_stream.wav", stream_audio, stream_sr)
-    print(time.time() - start)
+    chunk_dir = OUTPUT_DIR / "voice_design_stream_chunks" if SAVE_STREAM_CHUNKS else None
+    run_realtime_stream(
+        session,
+        STREAM_TEXT_DELTAS,
+        OUTPUT_DIR / "voice_design_stream.wav",
+        chunk_dir=chunk_dir,
+        request_started_at=start,
+        stream_log=STREAM_LOG,
+    )
 
 if __name__ == "__main__":
     main()

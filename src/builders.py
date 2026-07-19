@@ -531,20 +531,26 @@ class Qwen3TTSPromptBuilder:
                 if anchor_text_ids.shape[1]
                 else np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
             )
-            if anchor_text_embed.shape[1]:
-                codec_pad = self.codec_embed(
-                    np.full((1, anchor_text_embed.shape[1]), int(self.talker_config["codec_pad_id"]), dtype=np.int64)
-                )
-                talker_input_embed = np.concatenate([talker_input_embed, anchor_text_embed + codec_pad], axis=1)
             codec_bos = self.codec_embed(np.array([[int(self.talker_config["codec_bos_id"])]], dtype=np.int64))
             anchor_codec_embed = self.ref_code_embed(anchor_code)
             initial_codec_embed = anchor_codec_embed[:, -1:].astype(self.dtype, copy=False)
             codec_side = np.concatenate([codec_bos, anchor_codec_embed], axis=1)
-            codec_side = codec_side + np.broadcast_to(
-                tts_pad_embed,
-                (1, codec_side.shape[1], tts_pad_embed.shape[-1]),
-            ).copy()
-            talker_input_embed = np.concatenate([talker_input_embed, codec_side], axis=1)
+            # anchor 是一段已经生成完成的“文本 + codec”示例，必须像 Base ICL
+            # 一样按时间位置相加。旧实现先放完整 anchor_text，再放完整
+            # anchor_codec，既把 KV 长度相加膨胀，也破坏了文本与音频的对应关系。
+            if anchor_text_embed.shape[1] < codec_side.shape[1]:
+                text_padding = np.broadcast_to(
+                    tts_pad_embed,
+                    (1, codec_side.shape[1] - anchor_text_embed.shape[1], tts_pad_embed.shape[-1]),
+                ).copy()
+                anchor_text_embed = np.concatenate([anchor_text_embed, text_padding], axis=1)
+            elif anchor_text_embed.shape[1] > codec_side.shape[1]:
+                # 正常流式 segment 每个文本 embedding 都会生成一帧 codec，因此
+                # codec_side（还含 codec_bos）应不短于文本。联合分词若产生极少量
+                # 边界差异，只裁掉无法与任何 codec frame 对齐的多余 anchor token。
+                anchor_text_embed = anchor_text_embed[:, : codec_side.shape[1]]
+            anchor_icl_embed = anchor_text_embed + codec_side
+            talker_input_embed = np.concatenate([talker_input_embed, anchor_icl_embed], axis=1)
 
         target_text_hidden = (
             self.text_project(input_id[:, 3:-5])
@@ -691,8 +697,17 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
         dtype: np.dtype | str = np.float32,
     ) -> None:
         super().__init__(model_path=model_path, onnx_dir=onnx_dir, providers=providers, dtype=dtype)
-        self._tokenizer_encoder_runner: Optional[OnnxSessionRunner] = None
-        self._speaker_encoder_runner: Optional[OnnxSessionRunner] = None
+        self.tokenizer_encoder_runner = OnnxSessionRunner(
+            self.onnx_dir / "tokenizer" / "tokenizer12hz_encode.onnx",
+            providers=self.providers,
+            name="tokenizer_encode",
+        )
+        self.speaker_encoder_runner = OnnxSessionRunner(
+            self.onnx_dir / "speaker_encoder" / "speaker_encoder.onnx",
+            providers=self.providers,
+            name="speaker_encoder",
+        )
+        self._validate_runner_output_dtype(self.speaker_encoder_runner, "speaker_embedding")
         self._reference_audio_cache: OrderedDict[Any, tuple[np.ndarray, int]] = OrderedDict()
         self._reference_code_cache: OrderedDict[Any, np.ndarray] = OrderedDict()
         self._speaker_embedding_cache: OrderedDict[Any, np.ndarray] = OrderedDict()
@@ -835,6 +850,7 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
         ref_code_for_metadata = None
         codec_bos_embed = self.codec_embed(np.array([[int(self.talker_config["codec_bos_id"])]], dtype=np.int64))
         initial_codec_embed = codec_bos_embed
+        first_text_embed_in_prefill = False
         if not x_vector_only_mode:
             ref_id = self.tokenize(self.build_ref_text(ref_text or ""))
             ref_code_for_metadata = np.asarray(ref_code, dtype=np.int64)
@@ -893,7 +909,11 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
                 target_text_hidden = np.concatenate([target_text_hidden, tts_eos_embed], axis=1)
             if target_text_hidden.shape[1] == 0:
                 raise ValueError("streaming prompt requires initial_text or include_initial_eos=True")
-            trailing_text_hidden = target_text_hidden
+            initial_codec_embed = codec_input_embedding[:, -1:].astype(self.dtype, copy=False)
+            first_decode_embed = target_text_hidden[:, :1] + initial_codec_embed
+            talker_input_embed = np.concatenate([talker_input_embed, first_decode_embed], axis=1)
+            trailing_text_hidden = target_text_hidden[:, 1:]
+            first_text_embed_in_prefill = True
 
         prompt = self._left_pad_prompt_batch([talker_input_embed], [trailing_text_hidden], tts_pad_embed)
         prompt.metadata.update(
@@ -907,6 +927,7 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
                 "defer_target_text": bool(defer_target_text),
                 "input_ids": input_id,
                 "initial_codec_embed": np.ascontiguousarray(initial_codec_embed.astype(self.dtype, copy=False)),
+                "first_text_embed_in_prefill": bool(first_text_embed_in_prefill),
                 "ref_code": ref_code_for_metadata,
                 "ref_code_len": int(ref_code_for_metadata.shape[0]) if ref_code_for_metadata is not None else 0,
                 "anchor_text": str(anchor_text or ""),
@@ -1038,7 +1059,7 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
         if sr != 24000:
             audio = resample_audio(audio, sr, 24000)
         audio = np.asarray(audio, dtype=np.float32).reshape(1, -1)
-        runner = self._get_tokenizer_encoder_runner()
+        runner = self.tokenizer_encoder_runner
         codes = runner.run(output_names=["codes"], feed={"audio": audio})[0]
         return np.asarray(codes[0], dtype=np.int64)
 
@@ -1046,32 +1067,12 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
         mel = np.asarray(mel, dtype=np.float32)
         if mel.ndim == 2:
             mel = mel[None, :, :]
-        runner = self._get_speaker_encoder_runner()
+        runner = self.speaker_encoder_runner
         speaker_embedding = runner.run(
             output_names=["speaker_embedding"],
             feed={"mel": mel},
         )[0]
         return np.asarray(speaker_embedding[0], dtype=self.dtype)
-
-    def _get_tokenizer_encoder_runner(self) -> OnnxSessionRunner:
-        if self._tokenizer_encoder_runner is None:
-            self._tokenizer_encoder_runner = OnnxSessionRunner(
-                self.onnx_dir / "tokenizer" / "tokenizer12hz_encode.onnx",
-                providers=self.providers,
-                name="tokenizer_encode",
-            )
-        return self._tokenizer_encoder_runner
-
-    def _get_speaker_encoder_runner(self) -> OnnxSessionRunner:
-        if self._speaker_encoder_runner is None:
-            self._speaker_encoder_runner = OnnxSessionRunner(
-                self.onnx_dir / "speaker_encoder" / "speaker_encoder.onnx",
-                providers=self.providers,
-                name="speaker_encoder",
-            )
-            self._validate_runner_output_dtype(self._speaker_encoder_runner, "speaker_embedding")
-        return self._speaker_encoder_runner
-
 
 class CustomVoicePromptBuilder(Qwen3TTSPromptBuilder):
     """Prompt builder for CustomVoice models: preset speaker id plus optional instruction."""

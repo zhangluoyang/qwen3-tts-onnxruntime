@@ -15,27 +15,110 @@ std::vector<float> SoftmaxSelected(const std::vector<float>& scores, const std::
   float max_score = kNegInf;
   for (int64_t idx : indices) max_score = std::max(max_score, scores[static_cast<size_t>(idx)]);
   std::vector<float> probs(indices.size(), 0.0f);
-  double total = 0.0;
+  float total = 0.0f;
   for (size_t i = 0; i < indices.size(); ++i) {
     float score = scores[static_cast<size_t>(indices[i])];
-    double v = std::isfinite(score) ? std::exp(static_cast<double>(score - max_score)) : 0.0;
-    probs[i] = static_cast<float>(v);
+    float v = std::isfinite(score) ? std::exp(score - max_score) : 0.0f;
+    probs[i] = v;
     total += v;
   }
   if (!std::isfinite(total) || total <= 0.0) {
     std::fill(probs.begin(), probs.end(), 1.0f / static_cast<float>(std::max<size_t>(1, probs.size())));
     return probs;
   }
-  for (float& p : probs) p = static_cast<float>(static_cast<double>(p) / total);
+  for (float& p : probs) p /= total;
   return probs;
+}
+
+uint32_t HashMix(uint32_t value, uint32_t* hash_constant) {
+  constexpr uint32_t kMultiplier = 0x931e8875U;
+  value ^= *hash_constant;
+  *hash_constant *= kMultiplier;
+  value *= *hash_constant;
+  value ^= value >> 16;
+  return value;
+}
+
+uint32_t Mix(uint32_t left, uint32_t right) {
+  uint32_t result = 0xca01f9ddU * left - 0x4973f715U * right;
+  result ^= result >> 16;
+  return result;
+}
+
+std::vector<uint64_t> NumPySeedSequence(uint64_t seed) {
+  std::vector<uint32_t> entropy{static_cast<uint32_t>(seed)};
+  if (seed >> 32) entropy.push_back(static_cast<uint32_t>(seed >> 32));
+
+  std::vector<uint32_t> pool(4, 0);
+  uint32_t hash_constant = 0x43b0d7e5U;
+  for (size_t i = 0; i < pool.size(); ++i) {
+    pool[i] = HashMix(i < entropy.size() ? entropy[i] : 0U, &hash_constant);
+  }
+  for (size_t source = 0; source < pool.size(); ++source) {
+    for (size_t destination = 0; destination < pool.size(); ++destination) {
+      if (source != destination) {
+        pool[destination] = Mix(pool[destination], HashMix(pool[source], &hash_constant));
+      }
+    }
+  }
+  for (size_t source = pool.size(); source < entropy.size(); ++source) {
+    for (size_t destination = 0; destination < pool.size(); ++destination) {
+      pool[destination] = Mix(pool[destination], HashMix(entropy[source], &hash_constant));
+    }
+  }
+
+  std::vector<uint32_t> state32(8);
+  hash_constant = 0x8b51f9ddU;
+  for (size_t i = 0; i < state32.size(); ++i) {
+    uint32_t value = pool[i % pool.size()];
+    value ^= hash_constant;
+    hash_constant *= 0x58f38dedU;
+    value *= hash_constant;
+    value ^= value >> 16;
+    state32[i] = value;
+  }
+
+  std::vector<uint64_t> state64(4);
+  for (size_t i = 0; i < state64.size(); ++i) {
+    state64[i] = static_cast<uint64_t>(state32[i * 2]) |
+                 (static_cast<uint64_t>(state32[i * 2 + 1]) << 32);
+  }
+  return state64;
+}
+
+uint64_t RotateRight(uint64_t value, unsigned rotation) {
+  return (value >> rotation) | (value << ((-rotation) & 63U));
 }
 
 }  // namespace
 
+Pcg64::Pcg64(uint64_t seed) {
+  const auto words = NumPySeedSequence(seed);
+  const UInt128 initial_state = (static_cast<UInt128>(words[0]) << 64) | words[1];
+  const UInt128 initial_sequence = (static_cast<UInt128>(words[2]) << 64) | words[3];
+  increment_ = (initial_sequence << 1) | 1;
+  NextUInt64();
+  state_ += initial_state;
+  NextUInt64();
+}
+
+uint64_t Pcg64::NextUInt64() {
+  constexpr UInt128 kMultiplier =
+      (static_cast<UInt128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+  state_ = state_ * kMultiplier + increment_;
+  const uint64_t high = static_cast<uint64_t>(state_ >> 64);
+  const uint64_t low = static_cast<uint64_t>(state_);
+  return RotateRight(high ^ low, static_cast<unsigned>(state_ >> 122));
+}
+
+double Pcg64::RandomDouble() {
+  return static_cast<double>(NextUInt64() >> 11) * 0x1.0p-53;
+}
+
 MainTokenSampler::MainTokenSampler(SamplingOptions options)
     : options_(options), owned_rng_(options.seed), rng_(&owned_rng_) {}
 
-MainTokenSampler::MainTokenSampler(SamplingOptions options, std::mt19937_64* rng)
+MainTokenSampler::MainTokenSampler(SamplingOptions options, Pcg64* rng)
     : options_(options), owned_rng_(options.seed), rng_(rng == nullptr ? &owned_rng_ : rng) {}
 
 int64_t MainTokenSampler::Sample(const std::vector<float>& logits,
@@ -94,17 +177,32 @@ int64_t MainTokenSampler::SampleTopKTopP(const std::vector<float>& scores) {
 
   if (options_.top_k > 0 && options_.top_k < static_cast<int>(indices.size())) {
     size_t k = static_cast<size_t>(options_.top_k);
-    std::nth_element(indices.begin(), indices.end() - static_cast<std::ptrdiff_t>(k), indices.end(),
-                     [&](int64_t a, int64_t b) { return scores[static_cast<size_t>(a)] < scores[static_cast<size_t>(b)]; });
+    std::sort(indices.begin(), indices.end(), [&](int64_t left, int64_t right) {
+      const float left_score = scores[static_cast<size_t>(left)];
+      const float right_score = scores[static_cast<size_t>(right)];
+      return left_score == right_score ? left < right : left_score < right_score;
+    });
     indices.erase(indices.begin(), indices.end() - static_cast<std::ptrdiff_t>(k));
   }
 
+  // np.argpartition 返回的 top-k 集合内部顺序不属于公开契约。两端统一按
+  // (logit, token_id) 升序排列，保证同一个 PCG64 随机数映射到同一 token。
+  std::sort(indices.begin(), indices.end(), [&](int64_t left, int64_t right) {
+    const float left_score = scores[static_cast<size_t>(left)];
+    const float right_score = scores[static_cast<size_t>(right)];
+    return left_score == right_score ? left < right : left_score < right_score;
+  });
+
   if (options_.top_p < 1.0f && indices.size() > 1) {
     std::sort(indices.begin(), indices.end(),
-              [&](int64_t a, int64_t b) { return scores[static_cast<size_t>(a)] > scores[static_cast<size_t>(b)]; });
+              [&](int64_t left, int64_t right) {
+                const float left_score = scores[static_cast<size_t>(left)];
+                const float right_score = scores[static_cast<size_t>(right)];
+                return left_score == right_score ? left < right : left_score > right_score;
+              });
     auto probs = SoftmaxSelected(scores, indices);
     std::vector<int64_t> kept;
-    double cum = 0.0;
+    float cum = 0.0f;
     for (size_t i = 0; i < indices.size(); ++i) {
       if (!kept.empty() && cum > options_.top_p) break;
       kept.push_back(indices[i]);
@@ -113,9 +211,15 @@ int64_t MainTokenSampler::SampleTopKTopP(const std::vector<float>& scores) {
     indices = std::move(kept);
   }
 
+  if (indices.size() == 1) return indices[0];
+
   auto probs = SoftmaxSelected(scores, indices);
-  std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
-  return indices[dist(*rng_)];
+  std::vector<float> cdf(probs.size());
+  std::partial_sum(probs.begin(), probs.end(), cdf.begin());
+  const double sample = rng_->RandomDouble() * static_cast<double>(cdf.back());
+  const auto found = std::upper_bound(cdf.begin(), cdf.end(), sample);
+  const size_t position = found == cdf.end() ? cdf.size() - 1 : static_cast<size_t>(found - cdf.begin());
+  return indices[position];
 }
 
 }  // namespace qwen3tts

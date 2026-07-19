@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <unordered_map>
@@ -29,6 +30,86 @@ void ValidateRank3(const FloatTensor& tensor, const std::string& name) {
   }
 }
 
+FloatTensor BuildExactTalkerAttentionMask(const Int64Tensor& attention_mask,
+                                          const std::vector<int64_t>& cache_position) {
+  const auto& shape = attention_mask.shape();
+  if (shape.size() != 2) {
+    throw std::invalid_argument("attention_mask must have shape [B,K]");
+  }
+  const int64_t batch = shape[0];
+  const int64_t key_len = shape[1];
+  const int64_t query_len = static_cast<int64_t>(cache_position.size());
+  constexpr float kFloat16Min = -65504.0f;
+  FloatTensor exact({batch, 1, query_len, key_len},
+                    std::vector<float>(static_cast<size_t>(batch * query_len * key_len), kFloat16Min));
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t q = 0; q < query_len; ++q) {
+      const bool query_valid = query_len != key_len || attention_mask.values()[static_cast<size_t>(b * key_len + q)] != 0;
+      if (!query_valid) continue;
+      for (int64_t k = 0; k < key_len; ++k) {
+        const bool key_valid = attention_mask.values()[static_cast<size_t>(b * key_len + k)] != 0;
+        if (!key_valid || k > cache_position[static_cast<size_t>(q)]) continue;
+        const size_t index = static_cast<size_t>(((b * query_len + q) * key_len) + k);
+        exact.values()[index] = 0.0f;
+      }
+    }
+  }
+  return exact;
+}
+
+float RoundFloat16(float value) {
+  return Ort::Float16_t(value).ToFloat();
+}
+
+struct TokenizerDecodeAuxInputs {
+  FloatTensor attention_mask;
+  FloatTensor rope_cos;
+  FloatTensor rope_sin;
+};
+
+TokenizerDecodeAuxInputs BuildTokenizerDecodeAuxInputs(int64_t codes_length) {
+  if (codes_length <= 0) throw std::invalid_argument("codes_length must be positive");
+  constexpr int64_t kSlidingWindow = 72;
+  constexpr int64_t kHeadDim = 64;
+  constexpr float kRopeTheta = 10000.0f;
+  constexpr float kFloat16Min = -65504.0f;
+
+  FloatTensor attention_mask(
+      {1, 1, codes_length, codes_length},
+      std::vector<float>(static_cast<size_t>(codes_length * codes_length), kFloat16Min));
+  for (int64_t query = 0; query < codes_length; ++query) {
+    const int64_t first_key = std::max<int64_t>(0, query - kSlidingWindow + 1);
+    for (int64_t key = first_key; key <= query; ++key) {
+      attention_mask.values()[static_cast<size_t>(query * codes_length + key)] = 0.0f;
+    }
+  }
+
+  std::vector<float> inv_freq(static_cast<size_t>(kHeadDim / 2));
+  for (int64_t i = 0; i < kHeadDim / 2; ++i) {
+    const float frequency_index = static_cast<float>(i * 2);
+    const float value = 1.0f / std::pow(kRopeTheta, frequency_index / static_cast<float>(kHeadDim));
+    inv_freq[static_cast<size_t>(i)] = RoundFloat16(value);
+  }
+
+  FloatTensor rope_cos({1, codes_length, kHeadDim});
+  FloatTensor rope_sin({1, codes_length, kHeadDim});
+  for (int64_t position = 0; position < codes_length; ++position) {
+    const float position_value = RoundFloat16(static_cast<float>(position));
+    for (int64_t i = 0; i < kHeadDim / 2; ++i) {
+      const float frequency = RoundFloat16(position_value * inv_freq[static_cast<size_t>(i)]);
+      const float cos_value = std::cos(frequency);
+      const float sin_value = std::sin(frequency);
+      for (int64_t half = 0; half < 2; ++half) {
+        const int64_t dim = i + half * (kHeadDim / 2);
+        const size_t index = static_cast<size_t>(position * kHeadDim + dim);
+        rope_cos.values()[index] = cos_value;
+        rope_sin.values()[index] = sin_value;
+      }
+    }
+  }
+  return {std::move(attention_mask), std::move(rope_cos), std::move(rope_sin)};
+}
+
 }  // namespace
 
 ClonePipeline::ClonePipeline(CloneRuntimeConfig config)
@@ -53,7 +134,7 @@ CloneResult ClonePipeline::Run(const CloneInputs& inputs) {
   return Run(inputs, nullptr);
 }
 
-CloneResult ClonePipeline::Run(const CloneInputs& inputs, std::mt19937_64* rng) {
+CloneResult ClonePipeline::Run(const CloneInputs& inputs, Pcg64* rng) {
   ValidateRank3(inputs.inputs_embeds, "inputs_embeds");
   ValidateRank3(inputs.trailing_text_hidden, "trailing_text_hidden");
   ValidateRank3(inputs.tts_pad_embed, "tts_pad_embed");
@@ -69,7 +150,9 @@ CloneResult ClonePipeline::Run(const CloneInputs& inputs, std::mt19937_64* rng) 
   sampling.first_codebook_mask_tail = config_.first_codebook_mask_tail;
   sampling.min_new_tokens = config_.min_new_tokens;
   sampling.seed = config_.seed;
-  MainTokenSampler sampler(sampling, rng);
+  Pcg64 owned_rng(config_.seed);
+  Pcg64* active_rng = rng == nullptr ? &owned_rng : rng;
+  MainTokenSampler sampler(sampling, active_rng);
 
   auto prefill_start = Clock::now();
   auto state = RunPrefill(inputs);
@@ -97,7 +180,7 @@ CloneResult ClonePipeline::Run(const CloneInputs& inputs, std::mt19937_64* rng) 
 
     FloatTensor text_embed = TextEmbedForStep(inputs, step);
     auto frame_start = Clock::now();
-    auto decoded = RunDecodeStep(std::move(state), first_token, text_embed);
+    auto decoded = RunDecodeStep(std::move(state), first_token, text_embed, active_rng);
     frame_decode_seconds += SecondsSince(frame_start, Clock::now());
     sub_talker_sample_seconds += decoded.sub_talker_sample_seconds;
     talker_core_decode_seconds += decoded.talker_core_decode_seconds;
@@ -135,7 +218,7 @@ CloneResult ClonePipeline::Run(const CloneInputs& inputs, const CloneRuntimeConf
 
 CloneResult ClonePipeline::Run(const CloneInputs& inputs,
                                const CloneRuntimeConfig& runtime_config,
-                               std::mt19937_64* rng) {
+                               Pcg64* rng) {
   CloneRuntimeConfig previous = config_;
   config_ = runtime_config;
   try {
@@ -152,8 +235,9 @@ ClonePipeline::TalkerState ClonePipeline::RunPrefill(const CloneInputs& inputs) 
   const int64_t seq_len = inputs.inputs_embeds.shape()[1];
   std::unordered_map<std::string, Ort::Value> feed;
   feed.emplace("inputs_embeds", talker_core_.MakeFloatInput(inputs.inputs_embeds, "inputs_embeds"));
-  feed.emplace("attention_mask", talker_core_.MakeInt64Input(inputs.attention_mask));
   auto cache_position = Range(0, seq_len);
+  const auto exact_attention_mask = BuildExactTalkerAttentionMask(inputs.attention_mask, cache_position);
+  feed.emplace("attention_mask", talker_core_.MakeFloatInput(exact_attention_mask, "attention_mask"));
   feed.emplace("cache_position", talker_core_.MakeInt64Input({seq_len}, cache_position));
 
   for (int64_t layer = 0; layer < config_.num_hidden_layers; ++layer) {
@@ -176,23 +260,36 @@ ClonePipeline::TalkerState ClonePipeline::RunPrefill(const CloneInputs& inputs) 
   return state;
 }
 
-ClonePipeline::DecodeStepOutput ClonePipeline::RunDecodeStep(TalkerState state, int64_t first_token,
-                                                             const FloatTensor& text_embed) {
+ClonePipeline::DecodeStepOutput ClonePipeline::RunDecodeStep(TalkerState state,
+                                                             int64_t first_token,
+                                                             const FloatTensor& text_embed,
+                                                             Pcg64* rng) {
+  if (rng == nullptr) throw std::invalid_argument("residual sampling requires a PCG64 state");
   std::unordered_map<std::string, Ort::Value> sample_feed;
   std::vector<int64_t> first_token_values{first_token};
+  std::vector<float> residual_random_values(static_cast<size_t>(config_.num_code_groups - 1));
+  for (float& value : residual_random_values) value = static_cast<float>(rng->RandomDouble());
+  const FloatTensor residual_random(
+      {1, config_.num_code_groups - 1},
+      std::move(residual_random_values));
   sample_feed.emplace("first_token", sub_talker_sample_.MakeInt64Input({1}, first_token_values));
   sample_feed.emplace("last_hidden", std::move(state.last_hidden));
   sample_feed.emplace("text_embed", sub_talker_sample_.MakeFloatInput(text_embed, "text_embed"));
+  sample_feed.emplace(
+      "residual_random_u",
+      sub_talker_sample_.MakeFloatInput(residual_random, "residual_random_u"));
   auto sample_start = Clock::now();
-  auto sample_outputs = sub_talker_sample_.RunIo(sample_feed, {"codebook_tokens", "decode_embed"}, {"decode_embed"});
+  auto sample_outputs = sub_talker_sample_.RunIoBinding(sample_feed, {"codebook_tokens", "decode_embed"});
   auto sample_end = Clock::now();
   Int64Tensor codebook_tokens = sub_talker_sample_.CopyInt64Tensor(sample_outputs[0]);
 
   std::unordered_map<std::string, Ort::Value> core_feed;
   core_feed.emplace("inputs_embeds", std::move(sample_outputs[1]));
   std::vector<int64_t> attention_values(static_cast<size_t>(state.past_len + 1), 1);
-  core_feed.emplace("attention_mask", talker_core_.MakeInt64Input({1, state.past_len + 1}, attention_values));
   std::vector<int64_t> cache_pos{state.past_len};
+  const Int64Tensor attention_mask({1, state.past_len + 1}, std::move(attention_values));
+  const auto exact_attention_mask = BuildExactTalkerAttentionMask(attention_mask, cache_pos);
+  core_feed.emplace("attention_mask", talker_core_.MakeFloatInput(exact_attention_mask, "attention_mask"));
   core_feed.emplace("cache_position", talker_core_.MakeInt64Input({1}, cache_pos));
   for (int64_t layer = 0; layer < config_.num_hidden_layers; ++layer) {
     core_feed.emplace("past_key_" + std::to_string(layer), std::move(state.past_keys[static_cast<size_t>(layer)]));
@@ -200,7 +297,7 @@ ClonePipeline::DecodeStepOutput ClonePipeline::RunDecodeStep(TalkerState state, 
   }
 
   auto core_start = Clock::now();
-  auto core_outputs = talker_core_.RunIo(core_feed, TalkerOutputNames(), TalkerDeviceOutputs());
+  auto core_outputs = talker_core_.RunIoBinding(core_feed, TalkerOutputNames());
   auto core_end = Clock::now();
   TalkerState next;
   next.logits = talker_core_.CopyLastLogits(core_outputs[0]);
@@ -252,6 +349,10 @@ FloatTensor ClonePipeline::DecodeAudioChunk(const Int64Tensor& code_chunk, int64
   feed.emplace("audio_codes", tokenizer_decode_.MakeInt64Input(code_chunk));
   std::vector<int64_t> context_value{context_frames};
   feed.emplace("context_frames", tokenizer_decode_.MakeInt64Input({}, context_value));
+  const auto aux = BuildTokenizerDecodeAuxInputs(code_chunk.shape()[1]);
+  feed.emplace("attention_mask", tokenizer_decode_.MakeFloatInput(aux.attention_mask, "attention_mask"));
+  feed.emplace("rope_cos", tokenizer_decode_.MakeFloatInput(aux.rope_cos, "rope_cos"));
+  feed.emplace("rope_sin", tokenizer_decode_.MakeFloatInput(aux.rope_sin, "rope_sin"));
   auto outputs = tokenizer_decode_.RunIo(feed, {"audio_values", "lengths"}, {});
   FloatTensor audio_values = tokenizer_decode_.CopyFloatTensor(outputs[0]);
   Int64Tensor lengths = tokenizer_decode_.CopyInt64Tensor(outputs[1]);

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <random>
 #include <vector>
 
 namespace qwen3tts {
@@ -19,10 +18,24 @@ struct SamplingOptions {
   uint64_t seed = 1234;
 };
 
+// 与 numpy.random.default_rng(seed) 使用相同的 SeedSequence + PCG64。
+// 这样相同 seed、logits 和采样参数在 Python/C++ 中产生相同随机数流。
+class Pcg64 {
+ public:
+  explicit Pcg64(uint64_t seed);
+  uint64_t NextUInt64();
+  double RandomDouble();
+
+ private:
+  using UInt128 = unsigned __int128;
+  UInt128 state_ = 0;
+  UInt128 increment_ = 1;
+};
+
 class MainTokenSampler {
  public:
   explicit MainTokenSampler(SamplingOptions options);
-  MainTokenSampler(SamplingOptions options, std::mt19937_64* rng);
+  MainTokenSampler(SamplingOptions options, Pcg64* rng);
 
   int64_t Sample(const std::vector<float>& logits,
                  const std::vector<int64_t>& generated_first_tokens,
@@ -36,8 +49,8 @@ class MainTokenSampler {
   int64_t SampleTopKTopP(const std::vector<float>& scores);
 
   SamplingOptions options_;
-  std::mt19937_64 owned_rng_;
-  std::mt19937_64* rng_;
+  Pcg64 owned_rng_;
+  Pcg64* rng_;
 };
 
 }  // namespace qwen3tts

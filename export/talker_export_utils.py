@@ -12,7 +12,7 @@ from onnx import TensorProto, helper
 
 RESIDUAL_TOP_K = 50
 RESIDUAL_TEMPERATURE = 0.9
-RESIDUAL_DO_SAMPLE = False
+RESIDUAL_DO_SAMPLE = True
 
 
 def resolve_talker(model_or_talker: nn.Module) -> nn.Module:

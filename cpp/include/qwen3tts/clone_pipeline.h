@@ -2,7 +2,6 @@
 
 #include <filesystem>
 #include <memory>
-#include <random>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -80,13 +79,16 @@ class ClonePipeline {
   explicit ClonePipeline(CloneRuntimeConfig config);
 
   CloneResult Run(const CloneInputs& inputs);
-  CloneResult Run(const CloneInputs& inputs, std::mt19937_64* rng);
+  CloneResult Run(const CloneInputs& inputs, Pcg64* rng);
   CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config);
-  CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config, std::mt19937_64* rng);
+  CloneResult Run(const CloneInputs& inputs, const CloneRuntimeConfig& runtime_config, Pcg64* rng);
   std::vector<std::pair<std::string, double>> SessionLoadTimings() const;
 
   TalkerState RunPrefill(const CloneInputs& inputs);
-  DecodeStepOutput RunDecodeStep(TalkerState state, int64_t first_token, const FloatTensor& text_embed);
+  DecodeStepOutput RunDecodeStep(TalkerState state,
+                                 int64_t first_token,
+                                 const FloatTensor& text_embed,
+                                 Pcg64* rng);
   FloatTensor TextEmbedForStep(const CloneInputs& inputs, int64_t step) const;
   FloatTensor DecodeAudio(const Int64Tensor& full_codes, int64_t context_frames) const;
   FloatTensor DecodeAudioChunk(const Int64Tensor& code_chunk, int64_t context_frames) const;

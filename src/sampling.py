@@ -32,18 +32,23 @@ def _sample_from_probs(indices, probs, rng):
 def _top_k_indices(scores, top_k):
     vocab_size = scores.shape[0]
     if top_k is None or top_k <= 0 or top_k >= vocab_size:
-        return np.arange(vocab_size, dtype=np.int64)
+        indices = np.arange(vocab_size, dtype=np.int64)
+        return indices[np.lexsort((indices, scores[indices]))]
     k = int(top_k)
     if k == 1:
         return np.array([int(np.argmax(scores))], dtype=np.int64)
-    return np.argpartition(scores, -k)[-k:].astype(np.int64, copy=False)
+    indices = np.arange(vocab_size, dtype=np.int64)
+    # 按 (logit, token_id) 升序确定 top-k 的成员和内部顺序，连 kth 边界
+    # 出现相同 logit 时也能在 Python/C++ 选择相同 token。
+    ordered = indices[np.lexsort((indices, scores))]
+    return ordered[-k:]
 
 
 def _apply_top_p_to_indices(scores, indices, top_p):
     if top_p is None or top_p >= 1.0 or indices.shape[0] <= 1:
         return indices, None
 
-    ordered = indices[np.argsort(scores[indices])[::-1]]
+    ordered = indices[np.lexsort((indices, -scores[indices]))]
     probs = _softmax_1d(scores[ordered])
     cum = np.cumsum(probs)
     remove = cum > float(top_p)
@@ -52,11 +57,11 @@ def _apply_top_p_to_indices(scores, indices, top_p):
         remove[0] = False
     keep = ~remove
     kept = ordered[keep]
-    kept_probs = probs[keep]
-    prob_sum = np.sum(kept_probs)
-    if not np.isfinite(prob_sum) or prob_sum <= 0.0:
-        return ordered[:1], np.array([1.0], dtype=np.float32)
-    return kept, kept_probs / prob_sum
+    if kept.shape[0] == 0:
+        return ordered[:1], None
+    # 过滤后由 sample_token 对保留集合重新 softmax；与 C++ 共用同一
+    # 浮点运算顺序，避免一次归一化结果再次归一化造成边界差异。
+    return kept, None
 
 
 def top_k_top_p_filter(logits, top_k=50, top_p=1.0):
