@@ -227,6 +227,11 @@ class BaseQwen3TTSOnnxModel : public Qwen3TTSOnnxModelBase {
                                         const std::string& language,
                                         const FloatTensor& ref_spk_embedding,
                                         bool include_initial_eos) const;
+  CloneInputs BuildCloneEmbeddingSegmentPrompt(const std::string& text,
+                                               const std::string& language,
+                                               const FloatTensor& ref_spk_embedding,
+                                               const std::string& anchor_text = "",
+                                               const Int64Tensor& anchor_code = Int64Tensor{}) const;
   CloneResult GenerateCloneAudioFromReference(const std::string& text,
                                               const VoiceCloneReference& reference,
                                               const std::string& language = "auto",

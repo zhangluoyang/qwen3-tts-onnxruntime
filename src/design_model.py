@@ -5,17 +5,18 @@ import numpy as np
 from src.builders import PromptInputs, VoiceDesignPromptBuilder
 from src.models import (
     AudioGenerationOutputs,
+    ConditionedSegmentStreamingSession,
     GenerationTimer,
     Qwen3TTSOnnxModelBase,
-    StreamingSessionBase,
     TalkerPrefillOutputs,
 )
 
 
-class VoiceDesignStreamingSession(StreamingSessionBase):
-    """VoiceDesign 连续 KV 流式会话；KV 超限时用 pinned/recent anchors 重建 prompt。"""
+class VoiceDesignSegmentStreamingSession(ConditionedSegmentStreamingSession):
+    """VoiceDesign 完整分段流式会话；每段使用新 prompt 和已完成 anchor。"""
 
     stream_debug_prefix = "design_segment"
+    init_debug_prefix = "design_session"
     stream_debug_mode = "voice_design_segment_prompt"
 
     def __init__(
@@ -23,31 +24,25 @@ class VoiceDesignStreamingSession(StreamingSessionBase):
         model: "DesignQwen3TTSOnnxModel",
         language: str = "auto",
         instruct: str | None = None,
-        audio_chunk_frames: int = 50,
-        pinned_anchor_segment_count: int = 1,
         **kwargs,
     ) -> None:
         self.instruct = instruct
-        super().__init__(
-            model=model,
-            language=language,
-            audio_chunk_frames=audio_chunk_frames,
-            pinned_anchor_segment_count=pinned_anchor_segment_count,
-            **kwargs,
-        )
+        super().__init__(model=model, language=language, **kwargs)
 
-    def _build_streaming_prompt(
+    def _init_debug_extra(self) -> dict[str, object]:
+        return {"instruct": self.instruct or ""}
+
+    def _build_segment_prompt(
         self,
-        initial_text: str,
-        include_initial_eos: bool,
-        anchor_text: str = "",
-        anchor_code: np.ndarray | None = None,
+        segment: str,
+        anchor_text: str,
+        anchor_code: np.ndarray | None,
     ) -> PromptInputs:
-        return self.model.prompt_builder.build_streaming(
+        return self.model.prompt_builder.build(
+            text=segment,
             instruct=self.instruct or "",
             language=self.language,
-            initial_text=initial_text,
-            include_initial_eos=include_initial_eos,
+            non_streaming_mode=True,
             anchor_text=anchor_text,
             anchor_code=anchor_code,
         )
@@ -141,13 +136,17 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         min_text_chunk_chars: int = 20,
         max_text_chunk_chars: int = 80,
         debug_stream: bool = False,
+        debug_stream_summary: bool = False,
+        debug_stream_every_n: int = 5,
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
         pinned_anchor_segment_count: int = 1,
+        max_anchor_code_frames: int | None = 360,
         max_tts_pad_steps: int | None = None,
-    ):
-        # 返回可手动 push_text/end_text 的会话；默认 audio_chunk_frames=300，
-        return VoiceDesignStreamingSession(
+    ) -> VoiceDesignSegmentStreamingSession:
+        # 外层 session 可持续接收文本；内部每个完整 segment 都构建新 prompt、
+        # 生成到 codec EOS，再把严格对应的 text+codec 保存为后续 anchor。
+        return VoiceDesignSegmentStreamingSession(
             model=self,
             language=language,
             instruct=instruct,
@@ -166,9 +165,12 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             min_text_chunk_chars=min_text_chunk_chars,
             max_text_chunk_chars=max_text_chunk_chars,
             debug_stream=debug_stream,
+            debug_stream_summary=debug_stream_summary,
+            debug_stream_every_n=debug_stream_every_n,
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
             pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_anchor_code_frames=max_anchor_code_frames,
             max_tts_pad_steps=max_tts_pad_steps,
         )
 
@@ -192,9 +194,12 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         min_text_chunk_chars: int = 20,
         max_text_chunk_chars: int = 80,
         debug_stream: bool = False,
+        debug_stream_summary: bool = False,
+        debug_stream_every_n: int = 5,
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
         pinned_anchor_segment_count: int = 1,
+        max_anchor_code_frames: int | None = 360,
         max_tts_pad_steps: int | None = None,
     ):
         # 便捷 generator：自动创建 session、推入所有文本 delta，并在最后收尾 flush。
@@ -216,9 +221,12 @@ class DesignQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             min_text_chunk_chars=min_text_chunk_chars,
             max_text_chunk_chars=max_text_chunk_chars,
             debug_stream=debug_stream,
+            debug_stream_summary=debug_stream_summary,
+            debug_stream_every_n=debug_stream_every_n,
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
             pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_anchor_code_frames=max_anchor_code_frames,
             max_tts_pad_steps=max_tts_pad_steps,
         )
         yield from self._iter_text_delta_stream(session, text_deltas)

@@ -791,6 +791,54 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
         )
         return prompt
 
+    def build_embedding_segment(
+        self,
+        text: str,
+        language: str = "auto",
+        ref_spk_embedding: Optional[np.ndarray] = None,
+        anchor_text: str = "",
+        anchor_code: Optional[np.ndarray] = None,
+    ) -> PromptInputs:
+        """Build one complete speaker-embedding segment with an optional aligned anchor.
+
+        The reference audio contributes only its speaker embedding.  Continuity between
+        generated segments comes from a previously completed ``text + codec`` pair;
+        the pair is prefilled as in-context history before generation of ``text``.
+        """
+        if ref_spk_embedding is None:
+            raise ValueError("ref_spk_embedding is required for speaker-embedding segment construction.")
+
+        anchor_text = str(anchor_text or "")
+        anchor_code, anchor_code_len = self._normalize_anchor_code(anchor_code)
+        if bool(anchor_text) != bool(anchor_code_len):
+            raise ValueError("anchor_text and anchor_code must describe the same completed segment(s).")
+
+        speaker_embed = np.asarray(ref_spk_embedding, dtype=self.dtype).reshape(1, 1, -1)
+        codec_prefill = self.codec_embed(np.array([self._codec_prefill_ids(language)], dtype=np.int64))
+        codec_input = np.concatenate(
+            [codec_prefill, speaker_embed, self._codec_tail_embed()],
+            axis=1,
+        )
+        prompt = self._build_conditioned_prompt(
+            text=text,
+            codec_input=codec_input,
+            non_streaming_mode=True,
+            anchor_text=anchor_text,
+            anchor_code=anchor_code,
+        )
+        prompt.metadata.update(
+            {
+                "mode": "base",
+                "language": language,
+                "x_vector_only_mode": True,
+                "icl_mode": False,
+                "non_streaming_mode": True,
+                "segment_reprompt_mode": True,
+                "speaker_embedding_with_generated_anchor": bool(anchor_code_len),
+            }
+        )
+        return prompt
+
     def build_from_prompt_item(
         self,
         text: str,

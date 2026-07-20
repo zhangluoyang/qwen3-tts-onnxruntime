@@ -299,7 +299,7 @@ int main() {
     }
     const std::string example_model = EnvValue("QWEN3TTS_EXAMPLE_MODEL", "all");
     const std::string base_stream_context_mode =
-        EnvValue("QWEN3TTS_BASE_STREAM_CONTEXT_MODE", "embedding");
+        EnvValue("QWEN3TTS_BASE_STREAM_CONTEXT_MODE", "icl");
     if (base_stream_context_mode != "embedding" && base_stream_context_mode != "icl") {
       throw std::invalid_argument("QWEN3TTS_BASE_STREAM_CONTEXT_MODE must be embedding/icl");
     }
@@ -307,7 +307,9 @@ int main() {
         example_model != "custom" && example_model != "design") {
       throw std::invalid_argument("QWEN3TTS_EXAMPLE_MODEL must be all/base/custom/design");
     }
-    const qwen3tts::GenerationOptions generation;
+    qwen3tts::GenerationOptions generation;
+    // 与 scripts/_single_paragraph_stream_test.py 的 STREAM_OPTIONS 一致。
+    generation.repetition_penalty = 1.0f;
 
     const auto deltas = StreamDeltas();
     const auto nonstream_text = NonstreamText();
@@ -339,8 +341,8 @@ int main() {
         SaveResult(output_dir / "base_clone_nonstream.wav", result);
       }
 
-      // 2. Base Clone 流式：embedding 连续复用 KV；ICL 每段重新 prefill，
-      // 但两种模式都会按 codec frame 持续返回音频。
+      // 2. Base Clone 流式：embedding / ICL 都按 Python 当前实现逐段构建
+      // 完整 prompt，每段独立 prefill，段内按 codec frame 持续返回音频。
       {
         const auto stream_path = output_dir / ("base_clone_stream_" + base_stream_context_mode + ".wav");
         RealtimeStreamSink sink(stream_path,
@@ -350,12 +352,13 @@ int main() {
                                 text_delta_interval_seconds);
         qwen3tts::SegmentStreamOptions stream_options;
         stream_options.generation = generation;
-        stream_options.generation.repetition_penalty = 1.0f;
         stream_options.context_mode = base_stream_context_mode == "icl"
                                           ? qwen3tts::StreamContextMode::kRefCodeIcl
                                           : qwen3tts::StreamContextMode::kSpeakerEmbedding;
         stream_options.max_kv_cache_len = 256;
         stream_options.kv_anchor_segment_count = 4;
+        stream_options.pinned_anchor_segment_count = 1;
+        stream_options.max_anchor_code_frames = 360;
         stream_options.debug_stream = debug_stream;
         configure_realtime_callbacks(stream_options, sink);
         auto text_source = MakeTextDeltaSource(deltas);
@@ -374,7 +377,8 @@ int main() {
         SaveResult(output_dir / "custom_voice_nonstream.wav", result);
       }
 
-      // 4. CustomVoice 流式，连续复用 KV；KV 过长时用 pinned/recent anchors 重建 prompt。
+      // 4. CustomVoice 流式：与 Python 一致，每个完整文本段独立 prefill，
+      // 仅把生成到 EOS 的 text+codec 保存为下一段 anchor。
       {
         RealtimeStreamSink sink(output_dir / "custom_voice_stream.wav",
                                 static_cast<int>(custom.AudioSampleRate()),
@@ -385,6 +389,8 @@ int main() {
         stream_options.generation = generation;
         stream_options.max_kv_cache_len = 256;
         stream_options.kv_anchor_segment_count = 4;
+        stream_options.pinned_anchor_segment_count = 1;
+        stream_options.max_anchor_code_frames = 360;
         stream_options.debug_stream = debug_stream;
         configure_realtime_callbacks(stream_options, sink);
         auto text_source = MakeTextDeltaSource(deltas);
@@ -403,7 +409,8 @@ int main() {
         SaveResult(output_dir / "voice_design_nonstream.wav", result);
       }
 
-      // 6. VoiceDesign 流式，连续复用 KV；KV 过长时保留首段 pinned anchor 和最近几段 anchor。
+      // 6. VoiceDesign 流式：与 Python 一致，每个完整文本段独立 prefill，
+      // 保留首段 pinned anchor 和最近完成的 rolling anchors。
       {
         RealtimeStreamSink sink(output_dir / "voice_design_stream.wav",
                                 static_cast<int>(design.AudioSampleRate()),
@@ -413,10 +420,9 @@ int main() {
         qwen3tts::SegmentStreamOptions stream_options;
         stream_options.generation = generation;
         stream_options.max_kv_cache_len = 256;
-        stream_options.kv_anchor_segment_count = 3;
+        stream_options.kv_anchor_segment_count = 4;
         stream_options.pinned_anchor_segment_count = 1;
-        stream_options.min_text_chunk_chars = 16;
-        stream_options.max_text_chunk_chars = 64;
+        stream_options.max_anchor_code_frames = 360;
         stream_options.debug_stream = debug_stream;
         configure_realtime_callbacks(stream_options, sink);
         auto text_source = MakeTextDeltaSource(deltas);

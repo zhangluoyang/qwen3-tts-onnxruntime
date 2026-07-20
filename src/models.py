@@ -1590,6 +1590,9 @@ class Qwen3TTSOnnxModelBase:
             return np.asarray(ref_code, dtype=np.int64)
         if prompt is None:
             return None
+        decode_context_code = prompt.metadata.get("decode_context_code")
+        if decode_context_code is not None:
+            return np.asarray(decode_context_code, dtype=np.int64)
         metadata_ref_code = prompt.metadata.get("ref_code")
         if metadata_ref_code is None:
             return None
@@ -2359,6 +2362,7 @@ class StreamingSessionBase:
         max_kv_cache_len: int | None = None,
         kv_anchor_segment_count: int = 3,
         pinned_anchor_segment_count: int = 0,
+        max_anchor_code_frames: int | None = 360,
         max_tts_pad_steps: int | None = None,
     ) -> None:
         self.model = model
@@ -2383,6 +2387,9 @@ class StreamingSessionBase:
         self.max_kv_cache_len = None if max_kv_cache_len is None else int(max_kv_cache_len)
         self.kv_anchor_segment_count = max(0, int(kv_anchor_segment_count))
         self.pinned_anchor_segment_count = max(0, int(pinned_anchor_segment_count))
+        self.max_anchor_code_frames = (
+            None if max_anchor_code_frames is None else max(0, int(max_anchor_code_frames))
+        )
         self.max_tts_pad_steps = None if max_tts_pad_steps is None else int(max_tts_pad_steps)
         if self.max_kv_cache_len is not None and self.max_kv_cache_len <= 0:
             raise ValueError("max_kv_cache_len must be positive when set")
@@ -2410,6 +2417,9 @@ class StreamingSessionBase:
         # pending 后保留一个正文段作为 lookahead：只有确认它后面还有正文时
         # 才执行 reprompt；如果它就是最后一段，则在 end_text 中沿用完整 KV 收尾。
         self._deferred_text_segment: str | None = None
+        # 只有分支 drain 到 codec EOS 后截取的连续尾部，才能安全地作为
+        # 下一分支的声学 anchor；按文本段提前保存的 codec 可能还没有读完。
+        self._completed_branch_tail_code: np.ndarray | None = None
 
     @property
     def sample_rate(self) -> int:
@@ -2662,6 +2672,28 @@ class StreamingSessionBase:
             return np.zeros((1, 0, self.model._num_code_groups()), dtype=np.int64)
         return np.stack(codes, axis=0).astype(np.int64)[None, :, :]
 
+    def _completed_branch_anchor_frame_budget(self) -> int | None:
+        # The completed tail is decoder-only context. The tokenizer needs no
+        # more than its configured left context, and keeping it out of talker
+        # prefill avoids changing EOS behavior or consuming the KV budget.
+        frame_budget = max(0, int(self.left_context_frames))
+        if self.max_anchor_code_frames is not None:
+            frame_budget = min(frame_budget, int(self.max_anchor_code_frames))
+        return frame_budget
+
+    def _capture_completed_branch_tail_code(self) -> np.ndarray | None:
+        """Copy the real contiguous codec tail after a branch reaches EOS."""
+
+        frame_budget = self._completed_branch_anchor_frame_budget()
+        if self.state is None or frame_budget == 0:
+            return None
+        codes = self.state.codes_array(include_discarded=True)
+        if codes.shape[1] <= 0:
+            return None
+        if frame_budget is not None:
+            codes = codes[:, -int(frame_budget) :, :]
+        return np.ascontiguousarray(codes.copy())
+
     def _maybe_save_kv_anchor(
         self,
         segment: str,
@@ -2732,6 +2764,7 @@ class StreamingSessionBase:
         reason: str,
         segment_steps: int,
         remaining_frames: int | None,
+        decode_context_code: np.ndarray | None = None,
     ) -> None:
         self._print_stream_anchor_debug(
             "reprompt",
@@ -2745,6 +2778,11 @@ class StreamingSessionBase:
                 "kv_cache_after_reprompt": self._debug_kv_summary(),
                 "anchor_text_chars": int(len(anchor_text)),
                 "anchor_code_frames": 0 if anchor_code is None else int(anchor_code.reshape(1, -1, self.model._num_code_groups()).shape[1]),
+                "decode_context_code_frames": (
+                    0
+                    if decode_context_code is None
+                    else int(decode_context_code.reshape(1, -1, self.model._num_code_groups()).shape[1])
+                ),
                 **self._anchor_debug_summary(),
             },
         )
@@ -2803,23 +2841,23 @@ class StreamingSessionBase:
         source: str | None = None,
         anchor_text: str = "",
         anchor_code: np.ndarray | None = None,
+        decode_context_code: np.ndarray | None = None,
     ):
         # 初次启动：构建 streaming prompt、执行 prefill、初始化音频缓冲，
         # 然后立刻消费 prompt.trailing_text_hidden。
         source = source or ("initial+tts_eos" if include_initial_eos else "initial")
         context = self._make_segment_debug_context(segment_text=initial_text, source=source)
         self._print_stream_segment_debug("begin", context)
-        start_frame = 0
         self._start_state(
             initial_text=initial_text,
             include_initial_eos=include_initial_eos,
             anchor_text=anchor_text,
             anchor_code=anchor_code,
+            decode_context_code=decode_context_code,
             debug_context=context,
         )
         yield from self._consume_pending_text_iter(allow_eos=include_initial_eos, debug_context=context)
         self._print_stream_segment_debug("end", context)
-        self._maybe_save_kv_anchor(initial_text, start_frame, context)
         self._mark_pending_kv_reprompt_after_segment(context)
 
     def _consume_text_segment_iter(
@@ -2866,22 +2904,26 @@ class StreamingSessionBase:
                 },
             )
             yield from self._finish_current_branch_for_reprompt_iter(debug_context=context)
-            anchor_text, anchor_code = self._combined_anchor()
+            # Keep talker prefill in the model's native speaker-embedding mode.
+            # The completed old branch tail is used only by the tokenizer
+            # decoder, where its last left-context frames smooth the PCM seam.
+            decode_context_code = self._completed_branch_tail_code
+            self._completed_branch_tail_code = None
             yield from self._start_iter(
                 segment,
                 include_initial_eos=False,
                 source="reprompt",
-                anchor_text=anchor_text,
-                anchor_code=anchor_code,
+                decode_context_code=decode_context_code,
             )
             self._print_reprompt_debug(
                 context,
                 before,
-                anchor_text,
-                anchor_code,
+                "",
+                None,
                 reason=reason,
                 segment_steps=segment_steps,
                 remaining_frames=remaining_frames,
+                decode_context_code=decode_context_code,
             )
             self._print_memory_debug(
                 "reprompt.after_restart",
@@ -2894,7 +2936,6 @@ class StreamingSessionBase:
             )
             return
         self._print_stream_segment_debug("begin", context)
-        start_frame = 0 if self.state is None else len(self.state.generated_codes)
         self.text_embeds.extend_sequence(segment_embeds)
         yield from self._consume_pending_text_iter(discard=discard, allow_eos=allow_eos, debug_context=context)
         self._print_stream_segment_debug("end", context)
@@ -2908,14 +2949,13 @@ class StreamingSessionBase:
             },
         )
         if not discard:
-            self._maybe_save_kv_anchor(segment, start_frame, context)
             self._mark_pending_kv_reprompt_after_segment(context)
 
     def _finish_current_branch_for_reprompt_iter(self, debug_context: dict[str, Any] | None = None):
         if self.state is None:
             return
         self._print_memory_debug(
-            "reprompt.flush_before",
+            "reprompt.finish_before",
             debug_context=debug_context,
             extra={
                 "state_finished": bool(self.state.finished),
@@ -2923,11 +2963,48 @@ class StreamingSessionBase:
                 "generated_frames": int(len(self.state.generated_codes)),
             },
         )
+
+        # A KV reprompt replaces the current internal decode state. Flushing the
+        # audio buffer alone only decodes codec frames that already exist; it
+        # does not generate speech that is still pending for accepted text.
+        # Close this branch with the model's text-side EOS, then let TTS padding
+        # advance the acoustic side to codec EOS before discarding the state.
+        if not self.state.finished:
+            if self.tts_eos_embed is None:
+                raise RuntimeError("streaming session is missing tts_eos_embed")
+            eos_context = self._make_segment_debug_context(
+                segment_text="<reprompt_tts_eos>",
+                source="reprompt_tts_eos",
+            )
+            self._print_stream_segment_debug("begin", eos_context)
+            self.text_embeds.append_embed(self.tts_eos_embed)
+            yield from self._consume_pending_text_iter(
+                allow_eos=False,
+                debug_context=eos_context,
+            )
+            self._print_stream_segment_debug("end", eos_context)
+            yield from self._drain_to_eos_iter()
+
+        self._completed_branch_tail_code = self._capture_completed_branch_tail_code()
+        self._print_stream_anchor_debug(
+            "completed_branch_tail",
+            debug_context,
+            extra={
+                "tail_code_frames": (
+                    0
+                    if self._completed_branch_tail_code is None
+                    else int(self._completed_branch_tail_code.shape[1])
+                ),
+                "max_anchor_code_frames": self.max_anchor_code_frames,
+                "effective_anchor_code_frames": self._completed_branch_anchor_frame_budget(),
+            },
+        )
+
         final = self.flush(debug_context=debug_context)
         if final is not None and final.audio.size:
             yield final
         self._print_memory_debug(
-            "reprompt.flush_after",
+            "reprompt.finish_after",
             debug_context=debug_context,
             extra={
                 "yielded_audio": bool(final is not None and final.audio.size),
@@ -2958,6 +3035,7 @@ class StreamingSessionBase:
         include_initial_eos: bool,
         anchor_text: str = "",
         anchor_code: np.ndarray | None = None,
+        decode_context_code: np.ndarray | None = None,
         debug_context: dict[str, Any] | None = None,
     ) -> None:
         prompt = self._build_streaming_prompt(
@@ -2966,6 +3044,10 @@ class StreamingSessionBase:
             anchor_text=anchor_text,
             anchor_code=anchor_code,
         )
+        if decode_context_code is not None:
+            prompt.metadata["decode_context_code"] = np.ascontiguousarray(
+                np.asarray(decode_context_code, dtype=np.int64).copy()
+            )
         self.tts_pad_embed = prompt.tts_pad_embed
         self.tts_eos_embed = self._resolve_tts_eos_embed(prompt)
         # max_new_tokens 仍然是当前 branch 的上限；这里额外加上 trailing_text_hidden
@@ -3135,7 +3217,7 @@ class VoiceCloneStreamingSession(StreamingSessionBase):
 
 
 class ConditionedSegmentStreamingSession:
-    """Base ICL、Custom、Design 共用的分段重组 prompt 流式会话。
+    """完整分段生成模式共用的 prompt 重组流式会话。
 
     每个文本 segment 单独构建一个完整的 non-streaming prompt，不复用
     上一段的 KV cache；segment 内部则逐帧生成 codec，并按 audio_chunk_frames
@@ -3585,7 +3667,7 @@ class ConditionedSegmentStreamingSession:
             output.metadata.update(
                 {
                     "streaming": True,
-                    "streaming_strategy": "icl_segment_reprompt_with_streaming_codec_decode",
+                    "streaming_strategy": f"{self.stream_debug_prefix}_reprompt_with_streaming_codec_decode",
                     "segment_chunk_index": int(audio_chunk_count),
                     "segment_index": int(segment_index),
                     "segment_source": str(source),
@@ -3602,7 +3684,10 @@ class ConditionedSegmentStreamingSession:
             generated_codes = np.concatenate(generated_code_parts, axis=1)
         else:
             generated_codes = np.zeros((1, 0, self.model._num_code_groups()), dtype=np.int64)
-        saved_as_next_anchor = self._save_anchor_segment(segment, generated_codes)
+        segment_completed = bool(stopped and stop_reason == "eos")
+        saved_as_next_anchor = bool(
+            segment_completed and self._save_anchor_segment(segment, generated_codes)
+        )
         end_extra = {
             "generated_frames": int(generated_codes.shape[1]),
             "audio_samples": int(audio_samples),
@@ -3612,6 +3697,7 @@ class ConditionedSegmentStreamingSession:
             "left_context_frames": int(self.left_context_frames),
             "stopped": bool(stopped),
             "stop_reason": str(stop_reason),
+            "segment_completed": bool(segment_completed),
             "saved_as_next_anchor": bool(saved_as_next_anchor),
             "next_segment_will_reprompt": True,
             **self._anchor_debug_summary(),
@@ -3640,12 +3726,65 @@ class ConditionedSegmentStreamingSession:
                     "code_chunk_count",
                     "stopped",
                     "stop_reason",
+                    "segment_completed",
                     "saved_as_next_anchor",
                     "anchor_total_frames",
                     "active_anchor_segment_frames",
                     "stored_anchor_total_frames",
                 }
             },
+        )
+
+
+class VoiceCloneEmbeddingSegmentStreamingSession(ConditionedSegmentStreamingSession):
+    """Base speaker-embedding mode with one fresh prefill per complete text segment."""
+
+    stream_debug_prefix = "embedding_segment"
+    init_debug_prefix = "embedding_session"
+    stream_debug_mode = "base_speaker_embedding_segment_prompt"
+
+    def __init__(
+        self,
+        model: "BaseQwen3TTSOnnxModel",
+        ref_audio: str | Path | tuple[np.ndarray, int],
+        ref_text: Optional[str],
+        language: str = "auto",
+        prepared_reference: VoiceCloneReference | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.ref_audio = ref_audio
+        self.ref_text = ref_text or ""
+        if prepared_reference is None:
+            prompt_builder = model.prompt_builder
+            audio_key = prompt_builder._reference_audio_cache_key(ref_audio)
+            audio, sr = prompt_builder._load_reference_audio_cached(ref_audio, audio_key)
+            self._speaker_embedding = prompt_builder._encode_speaker_embedding_cached(audio_key, audio, sr)
+            self._prepared_reference_used = False
+        else:
+            self.ref_text = prepared_reference.ref_text
+            self._speaker_embedding = prepared_reference.speaker_embedding
+            self._prepared_reference_used = True
+        super().__init__(model=model, language=language, **kwargs)
+
+    def _init_debug_extra(self) -> dict[str, Any]:
+        return {
+            "reference_mode": "speaker_embedding_only",
+            "speaker_embedding_shape": tuple(int(dim) for dim in self._speaker_embedding.shape),
+            "prepared_reference_used": bool(self._prepared_reference_used),
+        }
+
+    def _build_segment_prompt(
+        self,
+        segment: str,
+        anchor_text: str,
+        anchor_code: np.ndarray | None,
+    ) -> PromptInputs:
+        return self.model.prompt_builder.build_embedding_segment(
+            text=segment,
+            language=self.language,
+            ref_spk_embedding=self._speaker_embedding,
+            anchor_text=anchor_text,
+            anchor_code=anchor_code,
         )
 
 
@@ -3976,9 +4115,10 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         max_anchor_code_frames: int | None = 360,
         max_tts_pad_steps: int | None = None,
         prepared_reference: VoiceCloneReference | None = None,
-    ) -> VoiceCloneStreamingSession | VoiceCloneIclSegmentStreamingSession:
+    ) -> VoiceCloneEmbeddingSegmentStreamingSession | VoiceCloneIclSegmentStreamingSession:
         # Base clone 支持两种流式上下文：
-        # - speaker_embedding：只用说话人向量，音频 decode 没有 ref_code 前缀；
+        # - speaker_embedding：参考音频只提供说话人向量；后续 segment 使用已完整
+        #   生成的 text+codec 作为连续性 anchor，并为每段重新 prefill；
         # - ref_code_icl：把参考音频 codec 放进 prompt/decoder 上下文，音色更贴近参考。
         resolved_mode = self._resolve_stream_context_mode(context_mode, x_vector_only_mode)
         if resolved_mode == "ref_code_icl":
@@ -4009,12 +4149,11 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
                 max_anchor_code_frames=max_anchor_code_frames,
                 prepared_reference=prepared_reference,
             )
-        return VoiceCloneStreamingSession(
+        return VoiceCloneEmbeddingSegmentStreamingSession(
             model=self,
             ref_audio=ref_audio,
             ref_text=ref_text,
             language=language,
-            x_vector_only_mode=True,
             max_new_tokens=max_new_tokens,
             do_sample=do_sample,
             top_k=top_k,
@@ -4030,10 +4169,14 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             min_text_chunk_chars=min_text_chunk_chars,
             max_text_chunk_chars=max_text_chunk_chars,
             debug_stream=debug_stream,
+            debug_stream_summary=debug_stream_summary,
+            debug_stream_every_n=debug_stream_every_n,
             max_kv_cache_len=max_kv_cache_len,
             kv_anchor_segment_count=kv_anchor_segment_count,
             pinned_anchor_segment_count=pinned_anchor_segment_count,
+            max_anchor_code_frames=max_anchor_code_frames,
             max_tts_pad_steps=max_tts_pad_steps,
+            prepared_reference=prepared_reference,
         )
 
     def stream_clone_audio_from_reference(

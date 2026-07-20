@@ -366,13 +366,18 @@ std::vector<CloneResult> RunSegmentStream(Qwen3TTSOnnxModelBase& model,
           if (options.audio_chunk_callback) options.audio_chunk_callback(chunk);
           if (options.collect_output_chunks) outputs.push_back(std::move(chunk));
         });
-    // 只有 segment 完整生成结束后，才把全部纯新生成 codec 保存为下一段 anchor。
-    save_anchor(segment, result.generated_codes);
+    // 与 Python ConditionedSegmentStreamingSession 一致：只有真正生成到 codec
+    // EOS 的完整 segment，才能把严格对齐的 text+codec 保存为下一段 anchor。
+    // max_new_tokens 截断的半段不能进入后续 prompt，否则会把截断位置固化成
+    // 错误的声学上下文。
+    const bool segment_completed = result.stopped && result.stop_reason == "eos";
+    if (segment_completed) save_anchor(segment, result.generated_codes);
     debug_log("segment.end generated_frames=" + std::to_string(result.generated_codes.shape()[1]) +
               " audio_chunks=" + std::to_string(audio_chunk_count) +
               " audio_samples=" + std::to_string(audio_samples) +
               " stopped=" + std::to_string(result.stopped ? 1 : 0) +
-              " stop_reason=" + result.stop_reason);
+              " stop_reason=" + result.stop_reason +
+              " segment_completed=" + std::to_string(segment_completed ? 1 : 0));
   };
 
   size_t delta_index = 0;
@@ -1479,6 +1484,23 @@ CloneInputs BaseQwen3TTSOnnxModel::BuildCloneStreamingPrompt(const std::string& 
   return prompt;
 }
 
+CloneInputs BaseQwen3TTSOnnxModel::BuildCloneEmbeddingSegmentPrompt(
+    const std::string& text,
+    const std::string& language,
+    const FloatTensor& ref_spk_embedding,
+    const std::string& anchor_text,
+    const Int64Tensor& anchor_code) const {
+  if (ref_spk_embedding.empty()) throw std::invalid_argument("ref_spk_embedding is required");
+  const auto codec_input = ConcatAxis1(
+      {CodecEmbed(RowTensor(CodecPrefillIds(language))),
+       ReshapeFloat(ref_spk_embedding, {1, 1, static_cast<int64_t>(ref_spk_embedding.size())}),
+       CodecTailEmbed()});
+  // 对齐 Python BaseVoiceClonePromptBuilder.build_embedding_segment：参考音频
+  // 只提供 speaker embedding；已经完整结束的上一段 text+codec 作为 ICL
+  // history，当前段使用完整 non-streaming prompt 独立 prefill。
+  return BuildConditionedPrompt(text, codec_input, "", true, anchor_text, anchor_code);
+}
+
 CloneResult BaseQwen3TTSOnnxModel::GenerateCloneAudioFromReference(const std::string& text,
                                                                   const VoiceCloneReference& reference,
                                                                   const std::string& language,
@@ -1509,13 +1531,12 @@ std::vector<CloneResult> BaseQwen3TTSOnnxModel::StreamCloneAudioFromReference(
     const SegmentStreamOptions& options) {
   const auto speaker = EncodeSpeakerEmbeddingFile(reference.audio_path);
   if (options.context_mode == StreamContextMode::kSpeakerEmbedding) {
-    return RunContinuousStream(
-        text_delta_source, options,
-        [&](const std::string& initial_text,
-            bool include_initial_eos,
-            const std::string&,
-            const Int64Tensor&) {
-          return BuildCloneStreamingPrompt(initial_text, language, speaker, include_initial_eos);
+    return RunSegmentStream(
+        *this, text_delta_source, options,
+        [&](const std::string& segment,
+            const std::string& anchor_text,
+            const Int64Tensor& anchor_code) {
+          return BuildCloneEmbeddingSegmentPrompt(segment, language, speaker, anchor_text, anchor_code);
         });
   }
 
@@ -1633,18 +1654,18 @@ std::vector<CloneResult> CustomQwen3TTSOnnxModel::StreamCustomVoice(const TextDe
                                                                     const std::string& language,
                                                                     const std::string& instruct,
                                                                     const SegmentStreamOptions& options) {
-  return RunContinuousStream(
-      text_delta_source, options,
-      [&](const std::string& initial_text,
-          bool include_initial_eos,
+  return RunSegmentStream(
+      *this, text_delta_source, options,
+      [&](const std::string& segment,
           const std::string& anchor_text,
           const Int64Tensor& anchor_code) {
-        return BuildStreamingConditionedPrompt(initial_text,
-                                               CodecConditioning(language, speaker),
-                                               instruct,
-                                               include_initial_eos,
-                                               anchor_text,
-                                               anchor_code);
+        return BuildCustomVoicePrompt(segment,
+                                      speaker,
+                                      language,
+                                      instruct,
+                                      true,
+                                      anchor_text,
+                                      anchor_code);
       });
 }
 
@@ -1694,18 +1715,17 @@ std::vector<CloneResult> DesignQwen3TTSOnnxModel::StreamVoiceDesign(const TextDe
                                                                     const std::string& instruct,
                                                                     const std::string& language,
                                                                     const SegmentStreamOptions& options) {
-  return RunContinuousStream(
-      text_delta_source, options,
-      [&](const std::string& initial_text,
-          bool include_initial_eos,
+  return RunSegmentStream(
+      *this, text_delta_source, options,
+      [&](const std::string& segment,
           const std::string& anchor_text,
           const Int64Tensor& anchor_code) {
-        return BuildStreamingConditionedPrompt(initial_text,
-                                               CodecConditioning(language),
-                                               instruct,
-                                               include_initial_eos,
-                                               anchor_text,
-                                               anchor_code);
+        return BuildVoiceDesignPrompt(segment,
+                                      instruct,
+                                      language,
+                                      true,
+                                      anchor_text,
+                                      anchor_code);
       });
 }
 
