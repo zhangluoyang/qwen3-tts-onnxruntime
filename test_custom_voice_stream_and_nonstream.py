@@ -14,10 +14,8 @@ from src.custom_model import CustomQwen3TTSOnnxModel
 MODEL_DIR = "/home/zhang/.cache/modelscope/hub/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 ONNX_DIR = "onnx_custom_fp16"
 OUTPUT_DIR = Path("outputs")
-DEBUG_STREAM = os.environ.get("QWEN3TTS_DEBUG_STREAM", "0").strip().lower() in {"1", "true", "yes", "on"}
 STREAM_LOG = os.environ.get("QWEN3TTS_STREAM_LOG", "0").strip().lower() in {"1", "true", "yes", "on"}
 SAVE_STREAM_CHUNKS = os.environ.get("QWEN3TTS_SAVE_STREAM_CHUNKS", "0").strip().lower() in {"1", "true", "yes", "on"}
-AUDIO_CHUNK_FRAMES = int(os.environ.get("QWEN3TTS_AUDIO_CHUNK_FRAMES", "24"))
 TEXT_DELTA_INTERVAL_SECONDS = float(os.environ.get("QWEN3TTS_TEXT_DELTA_INTERVAL_SECONDS", "0.05"))
 
 SPEAKER = "serena"
@@ -156,12 +154,6 @@ def main() -> None:
         speaker=SPEAKER,
         language=LANGUAGE,
         instruct=INSTRUCT,
-        max_kv_cache_len=256,
-        kv_anchor_segment_count=4,
-        max_new_tokens=4096,
-        seed=1234,
-        audio_chunk_frames=AUDIO_CHUNK_FRAMES,
-        debug_stream=DEBUG_STREAM,
     )
     chunk_dir = OUTPUT_DIR / "custom_voice_stream_chunks" if SAVE_STREAM_CHUNKS else None
     run_realtime_stream(

@@ -44,14 +44,8 @@ STREAM_TEXT_DELTAS = [
 ]
 
 STREAM_TEXT = "".join(STREAM_TEXT_DELTAS)
-DEBUG_STREAM = os.environ.get("QWEN3TTS_DEBUG_STREAM", "0").strip().lower() in {"1", "true", "yes", "on"}
 STREAM_LOG = os.environ.get("QWEN3TTS_STREAM_LOG", "0").strip().lower() in {"1", "true", "yes", "on"}
 SAVE_STREAM_CHUNKS = os.environ.get("QWEN3TTS_SAVE_STREAM_CHUNKS", "0").strip().lower() in {"1", "true", "yes", "on"}
-KV_ANCHOR_SEGMENT_COUNT = 3
-PINNED_ANCHOR_SEGMENT_COUNT = 1
-MIN_TEXT_CHUNK_CHARS = 16
-MAX_TEXT_CHUNK_CHARS = 64
-AUDIO_CHUNK_FRAMES = int(os.environ.get("QWEN3TTS_AUDIO_CHUNK_FRAMES", "24"))
 TEXT_DELTA_INTERVAL_SECONDS = float(os.environ.get("QWEN3TTS_TEXT_DELTA_INTERVAL_SECONDS", "0.05"))
 
 
@@ -168,14 +162,6 @@ def main() -> None:
     session = model.create_voice_design_stream(
         instruct=INSTRUCT,
         language=LANGUAGE,
-        max_kv_cache_len=256,
-        kv_anchor_segment_count=KV_ANCHOR_SEGMENT_COUNT,
-        pinned_anchor_segment_count=PINNED_ANCHOR_SEGMENT_COUNT,
-        min_text_chunk_chars=MIN_TEXT_CHUNK_CHARS,
-        max_text_chunk_chars=MAX_TEXT_CHUNK_CHARS,
-        audio_chunk_frames=AUDIO_CHUNK_FRAMES,
-        seed=1234,
-        debug_stream=DEBUG_STREAM,
     )
     chunk_dir = OUTPUT_DIR / "voice_design_stream_chunks" if SAVE_STREAM_CHUNKS else None
     run_realtime_stream(

@@ -21,10 +21,8 @@ ONNX_DIR = "onnx_fp16"
 REF_AUDIO = "data/ref_from_mp3_24k_mono.wav"
 REF_TEXT = "告诉自己，不要怕"
 OUTPUT_DIR = Path("outputs")
-DEBUG_STREAM = os.environ.get("QWEN3TTS_DEBUG_STREAM", "0").strip().lower() in {"1", "true", "yes", "on"}
 STREAM_LOG = os.environ.get("QWEN3TTS_STREAM_LOG", "0").strip().lower() in {"1", "true", "yes", "on"}
 SAVE_STREAM_CHUNKS = os.environ.get("QWEN3TTS_SAVE_STREAM_CHUNKS", "0").strip().lower() in {"1", "true", "yes", "on"}
-AUDIO_CHUNK_FRAMES = int(os.environ.get("QWEN3TTS_AUDIO_CHUNK_FRAMES", "24"))
 TEXT_DELTA_INTERVAL_SECONDS = float(os.environ.get("QWEN3TTS_TEXT_DELTA_INTERVAL_SECONDS", "0.05"))
 CONTEXT_MODES = {
     "embedding": "speaker_embedding",
@@ -200,18 +198,6 @@ def main() -> None:
         x_vector_only_mode=args.context_mode == "embedding",
         ref_text=REF_TEXT,
         language="chinese",
-        max_new_tokens=2048,
-        do_sample=True,
-        top_k=50,
-        top_p=1.0,
-        temperature=0.9,
-        repetition_penalty=1.0,
-        min_new_tokens=2,
-        seed=1234,
-        audio_chunk_frames=AUDIO_CHUNK_FRAMES,
-        max_kv_cache_len=256,
-        kv_anchor_segment_count=4,
-        debug_stream=DEBUG_STREAM,
     )
     output_stem = f"base_clone_stream_{args.context_mode}"
     chunk_dir = OUTPUT_DIR / f"{output_stem}_chunks" if SAVE_STREAM_CHUNKS else None
