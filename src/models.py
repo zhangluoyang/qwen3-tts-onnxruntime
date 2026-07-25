@@ -30,7 +30,7 @@ DEFAULT_PROMPT_PROVIDERS = ["CPUExecutionProvider"]
 DEFAULT_RUNTIME_PROVIDERS = ["CUDAExecutionProvider"]
 DEFAULT_MAX_TEXT_CHUNK_CHARS = 64
 DEFAULT_MIN_TEXT_CHUNK_CHARS = 16
-DEFAULT_STREAM_AUDIO_CHUNK_FRAMES = 300
+DEFAULT_STREAM_AUDIO_CHUNK_FRAMES = 12
 DEFAULT_STREAM_LEFT_CONTEXT_FRAMES = 25
 DEFAULT_STREAM_MAX_NEW_TOKENS = 2048
 DEFAULT_STREAM_MIN_NEW_TOKENS = 2
@@ -1806,7 +1806,7 @@ class FixedAnchorSegmentStreamingSession:
         eos_token_id: int | None = None,
         rng: np.random.Generator | None = None,
         seed: int | None = 1234,
-        audio_chunk_frames: int = 300,
+        audio_chunk_frames: int = DEFAULT_STREAM_AUDIO_CHUNK_FRAMES,
         left_context_frames: int = 25,
         min_text_chunk_chars: int = DEFAULT_MIN_TEXT_CHUNK_CHARS,
         max_text_chunk_chars: int = DEFAULT_MAX_TEXT_CHUNK_CHARS,
