@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -43,6 +46,16 @@ DEFAULT_STREAM_DEBUG = os.environ.get("QWEN3TTS_DEBUG_STREAM", "0").strip().lowe
 }
 DEFAULT_STREAM_ANCHOR_TEXT = "我将使用这个声音继续为您为您朗读后面的文章。"
 DEFAULT_STREAM_HISTORY_CODE_FRAMES = 256
+DEFAULT_STREAM_ANCHOR_CACHE_ENTRIES = max(
+    0,
+    int(os.environ.get("QWEN3TTS_ANCHOR_CACHE_ENTRIES", "16")),
+)
+
+
+def _array_fingerprint(value: np.ndarray) -> tuple[tuple[int, ...], str, str]:
+    array = np.ascontiguousarray(np.asarray(value))
+    digest = hashlib.blake2b(array.tobytes(), digest_size=16).hexdigest()
+    return tuple(int(dim) for dim in array.shape), array.dtype.str, digest
 
 
 def _build_exact_talker_core_attention_mask(
@@ -207,6 +220,11 @@ class Qwen3TTSOnnxModelBase:
         self._tokenizer_decode_aux_input_cache: dict[int, dict[str, Any]] = {}
         self._decode_cache_position_cache: dict[int, np.ndarray] = {}
         self._suppressed_main_codec_tokens_cache: dict[int, np.ndarray] = {}
+        self._stream_anchor_cache: OrderedDict[Any, np.ndarray] = OrderedDict()
+        self._stream_anchor_cache_lock = threading.Lock()
+        self._stream_anchor_cache_hits = 0
+        self._stream_anchor_cache_misses = 0
+        self.stream_anchor_cache_entries = int(DEFAULT_STREAM_ANCHOR_CACHE_ENTRIES)
         self.audio_sample_rate, self.decode_upsample_rate = self._load_tokenizer_audio_config()
 
         self.prompt_builder = self._make_prompt_builder()
@@ -236,6 +254,44 @@ class Qwen3TTSOnnxModelBase:
 
     def _tokenizer_decode_path(self) -> Path:
         return self.onnx_dir / "tokenizer" / "tokenizer12hz_decode_chunk.onnx"
+
+    def _get_stream_anchor_cache(self, key: Any) -> np.ndarray | None:
+        if self.stream_anchor_cache_entries <= 0:
+            return None
+        with self._stream_anchor_cache_lock:
+            cached = self._stream_anchor_cache.get(key)
+            if cached is None:
+                self._stream_anchor_cache_misses += 1
+                return None
+            self._stream_anchor_cache.move_to_end(key)
+            self._stream_anchor_cache_hits += 1
+            return np.ascontiguousarray(cached.copy())
+
+    def _put_stream_anchor_cache(self, key: Any, anchor_code: np.ndarray) -> None:
+        if self.stream_anchor_cache_entries <= 0:
+            return
+        cached = np.ascontiguousarray(np.asarray(anchor_code, dtype=np.int64).copy())
+        with self._stream_anchor_cache_lock:
+            self._stream_anchor_cache[key] = cached
+            self._stream_anchor_cache.move_to_end(key)
+            while len(self._stream_anchor_cache) > self.stream_anchor_cache_entries:
+                self._stream_anchor_cache.popitem(last=False)
+
+    def clear_stream_anchor_cache(self) -> None:
+        """Clear process-local fixed-anchor codes and reset cache statistics."""
+        with self._stream_anchor_cache_lock:
+            self._stream_anchor_cache.clear()
+            self._stream_anchor_cache_hits = 0
+            self._stream_anchor_cache_misses = 0
+
+    def stream_anchor_cache_info(self) -> dict[str, int]:
+        with self._stream_anchor_cache_lock:
+            return {
+                "entries": len(self._stream_anchor_cache),
+                "max_entries": int(self.stream_anchor_cache_entries),
+                "hits": int(self._stream_anchor_cache_hits),
+                "misses": int(self._stream_anchor_cache_misses),
+            }
 
     def _make_prompt_builder(self):
         if self.prompt_builder_cls is None:
@@ -1816,6 +1872,7 @@ class FixedAnchorSegmentStreamingSession:
         debug_stream_every_n: int = 5,
         anchor_text: str = DEFAULT_STREAM_ANCHOR_TEXT,
         anchor_seed: int | None = 1234,
+        cache_anchor: bool = True,
         max_history_code_frames: int = DEFAULT_STREAM_HISTORY_CODE_FRAMES,
         **_: Any,
     ) -> None:
@@ -1848,6 +1905,10 @@ class FixedAnchorSegmentStreamingSession:
         if not self.anchor_text:
             raise ValueError("anchor_text must not be empty for fixed-anchor streaming")
         self.anchor_seed = anchor_seed
+        self.cache_anchor = bool(cache_anchor)
+        self._anchor_cache_hit = False
+        self._anchor_cache_key_resolved = False
+        self._resolved_anchor_cache_key: Any | None = None
         self.max_history_code_frames = int(max_history_code_frames)
         if self.max_history_code_frames < 0:
             raise ValueError("max_history_code_frames must be non-negative")
@@ -1870,6 +1931,7 @@ class FixedAnchorSegmentStreamingSession:
                 f"{init_extra_text} "
                 f"anchor_text={self.anchor_text!r} "
                 f"anchor_seed={self.anchor_seed!r} "
+                f"cache_anchor={self.cache_anchor} "
                 f"max_history_code_frames={self.max_history_code_frames} "
                 f"audio_chunk_frames={self.audio_chunk_frames} "
                 f"left_context_frames={self.left_context_frames}",
@@ -1883,6 +1945,7 @@ class FixedAnchorSegmentStreamingSession:
                 f"mode={self.stream_debug_mode} "
                 f"anchor_text={self.anchor_text!r} "
                 f"anchor_seed={self.anchor_seed!r} "
+                f"cache_anchor={self.cache_anchor} "
                 f"max_history_code_frames={self.max_history_code_frames} "
                 f"audio_chunk_frames={self.audio_chunk_frames} "
                 f"left_context_frames={self.left_context_frames} "
@@ -1898,6 +1961,10 @@ class FixedAnchorSegmentStreamingSession:
     @property
     def is_finished(self) -> bool:
         return self._ended
+
+    @property
+    def anchor_cache_hit(self) -> bool:
+        return bool(self._anchor_cache_hit)
 
     def push_text(self, text_fragment: str) -> list[AudioGenerationOutputs]:
         return list(self.push_text_iter(text_fragment))
@@ -1948,6 +2015,39 @@ class FixedAnchorSegmentStreamingSession:
             anchor_code=None,
         )
 
+    def _anchor_cache_condition_key(self) -> Any | None:
+        return None
+
+    def _anchor_cache_key(self) -> Any | None:
+        if self._anchor_cache_key_resolved:
+            return self._resolved_anchor_cache_key
+        # anchor_seed=None 表示每次随机生成，不能安全复用旧 anchor。
+        if not self.cache_anchor or self.anchor_seed is None:
+            self._anchor_cache_key_resolved = True
+            return None
+        condition_key = self._anchor_cache_condition_key()
+        if condition_key is None:
+            self._anchor_cache_key_resolved = True
+            return None
+        self._resolved_anchor_cache_key = (
+            "fixed_stream_anchor_v1",
+            self.stream_debug_mode,
+            condition_key,
+            self.language,
+            self.anchor_text,
+            self.anchor_seed,
+            self.max_new_tokens,
+            self.do_sample,
+            self.top_k,
+            self.top_p,
+            self.temperature,
+            self.repetition_penalty,
+            self.min_new_tokens,
+            self.eos_token_id,
+        )
+        self._anchor_cache_key_resolved = True
+        return self._resolved_anchor_cache_key
+
     def prepare_anchor(self) -> np.ndarray:
         """Generate this session's fixed codec anchor without decoding or yielding audio."""
         if self._voice_anchor_code is not None:
@@ -1955,9 +2055,32 @@ class FixedAnchorSegmentStreamingSession:
         if self._preparing_anchor:
             raise RuntimeError("fixed voice anchor preparation is already in progress")
 
+        started_at = time.perf_counter()
+        anchor_cache_key = self._anchor_cache_key()
+        if anchor_cache_key is not None:
+            cached_anchor = self.model._get_stream_anchor_cache(anchor_cache_key)
+            if cached_anchor is not None:
+                self._voice_anchor_code = cached_anchor
+                self._anchor_cache_hit = True
+                extra = {
+                    "anchor_text": self.anchor_text,
+                    "anchor_seed": self.anchor_seed,
+                    "anchor_code_frames": int(self._voice_anchor_code.shape[1]),
+                    "audio_decoded": False,
+                    "anchor_cache_enabled": True,
+                    "anchor_cache_hit": True,
+                    "elapsed_seconds": float(time.perf_counter() - started_at),
+                }
+                self._print_segment_debug(
+                    "anchor_ready", -1, "fixed_anchor", self.anchor_text, extra=extra
+                )
+                self._print_segment_summary(
+                    "anchor_ready", -1, "fixed_anchor", self.anchor_text, extra=extra
+                )
+                return np.ascontiguousarray(self._voice_anchor_code.copy())
+
         self._preparing_anchor = True
         generation: CodeGenerationOutputs | None = None
-        started_at = time.perf_counter()
         try:
             prompt = self._build_anchor_prompt()
             prompt.metadata["debug_tts_segment"] = {
@@ -1998,11 +2121,16 @@ class FixedAnchorSegmentStreamingSession:
             self._preparing_anchor = False
             self.model._release_code_generation_runtime(generation)
 
+        if anchor_cache_key is not None:
+            self.model._put_stream_anchor_cache(anchor_cache_key, self._voice_anchor_code)
+        self._anchor_cache_hit = False
         extra = {
             "anchor_text": self.anchor_text,
             "anchor_seed": self.anchor_seed,
             "anchor_code_frames": int(self._voice_anchor_code.shape[1]),
             "audio_decoded": False,
+            "anchor_cache_enabled": anchor_cache_key is not None,
+            "anchor_cache_hit": False,
             "elapsed_seconds": float(time.perf_counter() - started_at),
         }
         self._print_segment_debug("anchor_ready", -1, "fixed_anchor", self.anchor_text, extra=extra)
@@ -2101,6 +2229,8 @@ class FixedAnchorSegmentStreamingSession:
             "anchor_seed": self.anchor_seed,
             "anchor_code_frames": self._anchor_code_len(self._voice_anchor_code),
             "anchor_audio_decoded": False,
+            "anchor_cache_enabled": self._anchor_cache_key() is not None,
+            "anchor_cache_hit": bool(self._anchor_cache_hit),
             "max_history_code_frames": int(self.max_history_code_frames),
             "history_code_frames": int(self._history_code_frames),
             "history_segment_count": int(self.history_segment_count),
@@ -2349,6 +2479,12 @@ class VoiceCloneEmbeddingSegmentStreamingSession(FixedAnchorSegmentStreamingSess
             "prepared_reference_used": bool(self._prepared_reference_used),
         }
 
+    def _anchor_cache_condition_key(self) -> Any:
+        return (
+            "speaker_embedding",
+            _array_fingerprint(self._speaker_embedding),
+        )
+
     def _build_segment_prompt(
         self,
         segment: str,
@@ -2431,6 +2567,14 @@ class VoiceCloneIclSegmentStreamingSession(FixedAnchorSegmentStreamingSession):
             "ref_code_len": int(self._ref_code.shape[0]),
             "prepared_reference_used": bool(self._prepared_reference_used),
         }
+
+    def _anchor_cache_condition_key(self) -> Any:
+        return (
+            "ref_code_icl",
+            self.ref_text,
+            _array_fingerprint(self._ref_code),
+            _array_fingerprint(self._speaker_embedding),
+        )
 
     def _combined_anchor(self) -> tuple[str, np.ndarray]:
         anchor_text, anchor_code = super()._combined_anchor()
@@ -2651,6 +2795,7 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         debug_stream_every_n: int = 5,
         anchor_text: str = DEFAULT_STREAM_ANCHOR_TEXT,
         anchor_seed: int | None = DEFAULT_STREAM_SEED,
+        cache_anchor: bool = True,
         max_history_code_frames: int = DEFAULT_STREAM_HISTORY_CODE_FRAMES,
         prepared_reference: VoiceCloneReference | None = None,
     ) -> VoiceCloneEmbeddingSegmentStreamingSession | VoiceCloneIclSegmentStreamingSession:
@@ -2685,6 +2830,7 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
                 debug_stream_every_n=debug_stream_every_n,
                 anchor_text=anchor_text,
                 anchor_seed=anchor_seed,
+                cache_anchor=cache_anchor,
                 max_history_code_frames=max_history_code_frames,
                 prepared_reference=prepared_reference,
             )
@@ -2713,6 +2859,7 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             debug_stream_every_n=debug_stream_every_n,
             anchor_text=anchor_text,
             anchor_seed=anchor_seed,
+            cache_anchor=cache_anchor,
             max_history_code_frames=max_history_code_frames,
             prepared_reference=prepared_reference,
         )
@@ -2745,6 +2892,7 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
         debug_stream_every_n: int = 5,
         anchor_text: str = DEFAULT_STREAM_ANCHOR_TEXT,
         anchor_seed: int | None = DEFAULT_STREAM_SEED,
+        cache_anchor: bool = True,
         max_history_code_frames: int = DEFAULT_STREAM_HISTORY_CODE_FRAMES,
         prepared_reference: VoiceCloneReference | None = None,
     ):
@@ -2776,6 +2924,7 @@ class BaseQwen3TTSOnnxModel(Qwen3TTSOnnxModelBase):
             debug_stream_every_n=debug_stream_every_n,
             anchor_text=anchor_text,
             anchor_seed=anchor_seed,
+            cache_anchor=cache_anchor,
             max_history_code_frames=max_history_code_frames,
             prepared_reference=prepared_reference,
         )
