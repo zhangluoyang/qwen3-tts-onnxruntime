@@ -1750,7 +1750,7 @@ class StreamingTextBuffer:
     coarse 粒度只把句末标点作为正常边界，弱标点仅作为 max_chars 兜底。
     """
 
-    _split_pattern = re.compile(r"[。！？!?\.\u2026]\s*|[;；,，]\s*|\n")
+    _split_pattern = re.compile(r"[。！？!?\.\u2026]\s*|[,，]\s*|\n")
     _strong_split_pattern = re.compile(r"[。！？!?\.\u2026]+\s*|\n")
     _weak_split_pattern = re.compile(r"[;；,，、:：]\s*")
 

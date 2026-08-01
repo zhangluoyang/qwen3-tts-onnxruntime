@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -364,12 +362,6 @@ class Qwen3TTSPromptBuilder:
             return np.zeros((1, 0), dtype=np.int64)
         return self.tokenize(self.build_assistant_text(text))[:, 3:-5]
 
-    def target_text_embeds(self, text: str) -> np.ndarray:
-        ids = self.target_text_ids(text)
-        if ids.shape[1] == 0:
-            return np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
-        return self.text_project(ids)
-
     def _normalize_anchor_code(self, anchor_code: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], int]:
         if anchor_code is None:
             return None, 0
@@ -500,90 +492,6 @@ class Qwen3TTSPromptBuilder:
                 "decode_context_code_len": int(anchor_code_len),
                 # anchor_code 不只给 talker 当 in-context，也要给 tokenizer decoder
                 # 当左上下文；context_frames 会裁掉它对应的音频，避免边界处从零上下文起声。
-                "ref_code": anchor_code if anchor_code_len > 0 else None,
-            }
-        )
-        return prompt
-
-    def _build_streaming_conditioned_prompt(
-        self,
-        codec_input: np.ndarray,
-        instruct: Optional[str] = None,
-        initial_text: str = "",
-        include_initial_eos: bool = False,
-        anchor_text: str = "",
-        anchor_code: Optional[np.ndarray] = None,
-    ) -> PromptInputs:
-        input_id = self.tokenize(self.build_assistant_text(initial_text or ""))
-        instruct_embed = self._instruct_embed(instruct)
-        tts_bos_embed, tts_eos_embed, tts_pad_embed = self._tts_special_embeds()
-
-        role_embed = self.text_project(input_id[:, :3])
-        codec_part = self._role_aligned_codec_part(codec_input, tts_bos_embed, tts_pad_embed)
-        talker_input_embed = np.concatenate([role_embed, codec_part], axis=1)
-        anchor_code, anchor_code_len = self._normalize_anchor_code(anchor_code)
-        initial_codec_embed = codec_input[:, -1:].astype(self.dtype, copy=False)
-
-        if anchor_code_len > 0:
-            anchor_text_ids = self.target_text_ids(anchor_text or "")
-            anchor_text_embed = (
-                self.text_project(anchor_text_ids)
-                if anchor_text_ids.shape[1]
-                else np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
-            )
-            codec_bos = self.codec_embed(np.array([[int(self.talker_config["codec_bos_id"])]], dtype=np.int64))
-            anchor_codec_embed = self.ref_code_embed(anchor_code)
-            initial_codec_embed = anchor_codec_embed[:, -1:].astype(self.dtype, copy=False)
-            codec_side = np.concatenate([codec_bos, anchor_codec_embed], axis=1)
-            # anchor 是一段已经生成完成的“文本 + codec”示例，必须像 Base ICL
-            # 一样按时间位置相加。旧实现先放完整 anchor_text，再放完整
-            # anchor_codec，既把 KV 长度相加膨胀，也破坏了文本与音频的对应关系。
-            if anchor_text_embed.shape[1] < codec_side.shape[1]:
-                text_padding = np.broadcast_to(
-                    tts_pad_embed,
-                    (1, codec_side.shape[1] - anchor_text_embed.shape[1], tts_pad_embed.shape[-1]),
-                ).copy()
-                anchor_text_embed = np.concatenate([anchor_text_embed, text_padding], axis=1)
-            elif anchor_text_embed.shape[1] > codec_side.shape[1]:
-                # 正常流式 segment 每个文本 embedding 都会生成一帧 codec，因此
-                # codec_side（还含 codec_bos）应不短于文本。联合分词若产生极少量
-                # 边界差异，只裁掉无法与任何 codec frame 对齐的多余 anchor token。
-                anchor_text_embed = anchor_text_embed[:, : codec_side.shape[1]]
-            anchor_icl_embed = anchor_text_embed + codec_side
-            talker_input_embed = np.concatenate([talker_input_embed, anchor_icl_embed], axis=1)
-
-        target_text_hidden = (
-            self.text_project(input_id[:, 3:-5])
-            if input_id[:, 3:-5].shape[1]
-            else np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
-        )
-        if include_initial_eos:
-            target_text_hidden = np.concatenate([target_text_hidden, tts_eos_embed], axis=1)
-        if target_text_hidden.shape[1] == 0:
-            raise ValueError("streaming conditioned prompt requires initial_text or include_initial_eos=True")
-
-        if instruct_embed is not None:
-            talker_input_embed = np.concatenate([instruct_embed, talker_input_embed], axis=1)
-
-        # 和官方 generate 的相位对齐：第一帧的 codec_bos/speaker 尾部 embedding
-        # 与第一个目标文本 embedding 相加后放进 prefill。这样 prefill 输出的 logits
-        # 已经可以直接 sample 第 0 帧 codec，后续统一走 sample_then_advance。
-        first_text_embed = target_text_hidden[:, :1]
-        first_decode_embed = first_text_embed + initial_codec_embed
-        talker_input_embed = np.concatenate([talker_input_embed, first_decode_embed], axis=1)
-        trailing_text_hidden = target_text_hidden[:, 1:]
-
-        prompt = self._left_pad_prompt_batch([talker_input_embed], [trailing_text_hidden], tts_pad_embed)
-        prompt.metadata.update(
-            {
-                "input_ids": input_id,
-                "tts_eos_embed": tts_eos_embed,
-                "initial_codec_embed": np.ascontiguousarray(initial_codec_embed),
-                "first_text_embed_in_prefill": True,
-                "initial_text": initial_text or "",
-                "anchor_text": str(anchor_text or ""),
-                "anchor_code_len": int(anchor_code_len),
-                "decode_context_code_len": int(anchor_code_len),
                 "ref_code": anchor_code if anchor_code_len > 0 else None,
             }
         )
@@ -799,11 +707,11 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
         anchor_text: str = "",
         anchor_code: Optional[np.ndarray] = None,
     ) -> PromptInputs:
-        """Build one complete speaker-embedding segment with an optional aligned anchor.
+        """Build one complete speaker-embedding segment with optional completed history.
 
         The reference audio contributes only its speaker embedding.  Continuity between
-        generated segments comes from a previously completed ``text + codec`` pair;
-        the pair is prefilled as in-context history before generation of ``text``.
+        generated segments comes from completed ``text + codec`` pairs, including the
+        fixed anchor and any rolling body history retained by the session.
         """
         if ref_spk_embedding is None:
             raise ValueError("ref_spk_embedding is required for speaker-embedding segment construction.")
@@ -856,134 +764,6 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
             non_streaming_mode=non_streaming_mode,
         )
 
-    def target_text_ids(self, text: str) -> np.ndarray:
-        if not text:
-            return np.zeros((1, 0), dtype=np.int64)
-        return self.tokenize(self.build_assistant_text(text))[:, 3:-5]
-
-    def target_text_embeds(self, text: str) -> np.ndarray:
-        ids = self.target_text_ids(text)
-        if ids.shape[1] == 0:
-            return np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
-        return self.text_project(ids)
-
-    def build_streaming(
-        self,
-        initial_text: str,
-        language: str = "auto",
-        ref_text: Optional[str] = None,
-        ref_code: Optional[np.ndarray] = None,
-        ref_spk_embedding: Optional[np.ndarray] = None,
-        x_vector_only_mode: bool = False,
-        include_initial_eos: bool = False,
-        defer_target_text: bool = False,
-        anchor_text: str = "",
-        anchor_code: Optional[np.ndarray] = None,
-    ) -> PromptInputs:
-        if not x_vector_only_mode and (ref_text is None or ref_text == ""):
-            raise ValueError("ref_text is required when x_vector_only_mode=False (ICL mode).")
-        if not x_vector_only_mode and ref_code is None:
-            raise ValueError("ref_code is required when x_vector_only_mode=False (ICL mode).")
-        if ref_spk_embedding is None:
-            raise ValueError("ref_spk_embedding is required for base voice-clone streaming prompt construction.")
-
-        input_id = self.tokenize(self.build_assistant_text(initial_text or ""))
-        speaker_embed = np.asarray(ref_spk_embedding, dtype=self.dtype).reshape(-1)
-        talker_input_embed, codec_input_embedding, _, tts_eos_embed, tts_pad_embed = self._build_talker_prefix(
-            input_id=input_id,
-            language=language,
-            speaker_embed=speaker_embed,
-        )
-
-        ref_code_for_metadata = None
-        codec_bos_embed = self.codec_embed(np.array([[int(self.talker_config["codec_bos_id"])]], dtype=np.int64))
-        initial_codec_embed = codec_bos_embed
-        first_text_embed_in_prefill = False
-        if not x_vector_only_mode:
-            ref_id = self.tokenize(self.build_ref_text(ref_text or ""))
-            ref_code_for_metadata = np.asarray(ref_code, dtype=np.int64)
-            anchor_code, anchor_code_len = self._normalize_anchor_code(anchor_code)
-            if anchor_code is not None:
-                ref_code_for_metadata = np.concatenate([ref_code_for_metadata, anchor_code], axis=0)
-            ref_text_embed = self.text_project(ref_id[:, 3:-2]) if ref_id[:, 3:-2].shape[1] else np.zeros(
-                (1, 0, int(self.talker_config["hidden_size"])),
-                dtype=self.dtype,
-            )
-            anchor_text_ids = self.target_text_ids(anchor_text or "")
-            anchor_text_embed = self.text_project(anchor_text_ids) if anchor_text_ids.shape[1] else np.zeros(
-                (1, 0, int(self.talker_config["hidden_size"])),
-                dtype=self.dtype,
-            )
-            target_text_hidden = self.text_project(input_id[:, 3:-5]) if input_id[:, 3:-5].shape[1] else np.zeros(
-                (1, 0, int(self.talker_config["hidden_size"])),
-                dtype=self.dtype,
-            )
-            prefix_text_embed = np.concatenate([ref_text_embed, anchor_text_embed], axis=1)
-            text_embed = prefix_text_embed if defer_target_text else np.concatenate(
-                [prefix_text_embed, target_text_hidden],
-                axis=1,
-            )
-            if include_initial_eos:
-                if defer_target_text:
-                    target_text_hidden = np.concatenate([target_text_hidden, tts_eos_embed], axis=1)
-                else:
-                    text_embed = np.concatenate([text_embed, tts_eos_embed], axis=1)
-
-            codec_embed = self.ref_code_embed(ref_code_for_metadata)
-            initial_codec_embed = codec_embed[:, -1:].astype(self.dtype, copy=False)
-            codec_embed = np.concatenate([codec_bos_embed, codec_embed], axis=1)
-            if text_embed.shape[1] > codec_embed.shape[1]:
-                trailing_text_hidden = text_embed[:, codec_embed.shape[1]:].astype(self.dtype, copy=False)
-                text_embed = text_embed[:, : codec_embed.shape[1]]
-            elif text_embed.shape[1] < codec_embed.shape[1]:
-                pads = np.broadcast_to(
-                    tts_pad_embed,
-                    (1, codec_embed.shape[1] - text_embed.shape[1], tts_pad_embed.shape[-1]),
-                ).copy()
-                text_embed = np.concatenate([text_embed, pads], axis=1)
-                trailing_text_hidden = np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
-            else:
-                trailing_text_hidden = np.zeros((1, 0, int(self.talker_config["hidden_size"])), dtype=self.dtype)
-            if defer_target_text:
-                trailing_text_hidden = target_text_hidden.astype(self.dtype, copy=False)
-            icl_input_embed = text_embed + codec_embed
-            talker_input_embed = np.concatenate([talker_input_embed, icl_input_embed], axis=1)
-        else:
-            target_text_hidden = self.text_project(input_id[:, 3:-5]) if input_id[:, 3:-5].shape[1] else np.zeros(
-                (1, 0, int(self.talker_config["hidden_size"])),
-                dtype=self.dtype,
-            )
-            if include_initial_eos:
-                target_text_hidden = np.concatenate([target_text_hidden, tts_eos_embed], axis=1)
-            if target_text_hidden.shape[1] == 0:
-                raise ValueError("streaming prompt requires initial_text or include_initial_eos=True")
-            initial_codec_embed = codec_input_embedding[:, -1:].astype(self.dtype, copy=False)
-            first_decode_embed = target_text_hidden[:, :1] + initial_codec_embed
-            talker_input_embed = np.concatenate([talker_input_embed, first_decode_embed], axis=1)
-            trailing_text_hidden = target_text_hidden[:, 1:]
-            first_text_embed_in_prefill = True
-
-        prompt = self._left_pad_prompt_batch([talker_input_embed], [trailing_text_hidden], tts_pad_embed)
-        prompt.metadata.update(
-            {
-                "mode": "base",
-                "language": language,
-                "x_vector_only_mode": bool(x_vector_only_mode),
-                "icl_mode": bool(not x_vector_only_mode),
-                "streaming_mode": True,
-                "include_initial_eos": bool(include_initial_eos),
-                "defer_target_text": bool(defer_target_text),
-                "input_ids": input_id,
-                "initial_codec_embed": np.ascontiguousarray(initial_codec_embed.astype(self.dtype, copy=False)),
-                "first_text_embed_in_prefill": bool(first_text_embed_in_prefill),
-                "ref_code": ref_code_for_metadata,
-                "ref_code_len": int(ref_code_for_metadata.shape[0]) if ref_code_for_metadata is not None else 0,
-                "anchor_text": str(anchor_text or ""),
-                "anchor_code_len": int(anchor_code_len) if not x_vector_only_mode else 0,
-            }
-        )
-        return prompt
-
     def build_from_reference(
         self,
         text: str,
@@ -1007,37 +787,6 @@ class BaseVoiceClonePromptBuilder(Qwen3TTSPromptBuilder):
             ref_spk_embedding=spk_embedding,
             x_vector_only_mode=x_vector_only_mode,
             non_streaming_mode=non_streaming_mode,
-        )
-
-    def build_streaming_from_reference(
-        self,
-        initial_text: str,
-        ref_audio: str | Path | tuple[np.ndarray, int],
-        ref_text: Optional[str],
-        language: str = "auto",
-        x_vector_only_mode: bool = False,
-        include_initial_eos: bool = False,
-        defer_target_text: bool = False,
-        anchor_text: str = "",
-        anchor_code: Optional[np.ndarray] = None,
-    ) -> PromptInputs:
-        audio_key = self._reference_audio_cache_key(ref_audio)
-        audio, sr = self._load_reference_audio_cached(ref_audio, audio_key)
-        ref_code = None
-        if not x_vector_only_mode:
-            ref_code = self._encode_reference_audio_cached(audio_key, audio, sr)
-        spk_embedding = self._encode_speaker_embedding_cached(audio_key, audio, sr)
-        return self.build_streaming(
-            initial_text=initial_text,
-            language=language,
-            ref_text=ref_text,
-            ref_code=ref_code,
-            ref_spk_embedding=spk_embedding,
-            x_vector_only_mode=x_vector_only_mode,
-            include_initial_eos=include_initial_eos,
-            defer_target_text=defer_target_text,
-            anchor_text=anchor_text,
-            anchor_code=anchor_code,
         )
 
     def _reference_audio_cache_key(self, ref_audio: str | Path | tuple[np.ndarray, int]) -> tuple[Any, ...]:
@@ -1170,39 +919,6 @@ class CustomVoicePromptBuilder(Qwen3TTSPromptBuilder):
         )
         return prompt
 
-    def build_streaming(
-        self,
-        speaker: str,
-        language: str = "auto",
-        instruct: Optional[str] = None,
-        initial_text: str = "",
-        include_initial_eos: bool = False,
-        anchor_text: str = "",
-        anchor_code: Optional[np.ndarray] = None,
-    ) -> PromptInputs:
-        if instruct and self.is_0p6b_model():
-            raise ValueError("0.6B CustomVoice does not support instruct; only 1.7B CustomVoice allows instruct.")
-        codec_input = self._codec_conditioning(language=language, speaker=speaker)
-        prompt = self._build_streaming_conditioned_prompt(
-            codec_input=codec_input,
-            instruct=instruct,
-            initial_text=initial_text,
-            include_initial_eos=include_initial_eos,
-            anchor_text=anchor_text,
-            anchor_code=anchor_code,
-        )
-        prompt.metadata.update(
-            {
-                "mode": "custom_voice",
-                "language": language,
-                "speaker": self._normalize_speaker(speaker),
-                "instruct": instruct or "",
-                "streaming_mode": True,
-                "include_initial_eos": bool(include_initial_eos),
-            }
-        )
-        return prompt
-
     def _effective_language(self, language: str, speaker: str) -> str:
         language_key = str(language or "auto").lower()
         speaker_key = self._normalize_speaker(speaker)
@@ -1256,35 +972,6 @@ class VoiceDesignPromptBuilder(Qwen3TTSPromptBuilder):
                 "language": language,
                 "instruct": instruct or "",
                 "non_streaming_mode": bool(non_streaming_mode),
-            }
-        )
-        return prompt
-
-    def build_streaming(
-        self,
-        instruct: str,
-        language: str = "auto",
-        initial_text: str = "",
-        include_initial_eos: bool = False,
-        anchor_text: str = "",
-        anchor_code: Optional[np.ndarray] = None,
-    ) -> PromptInputs:
-        codec_input = self._codec_conditioning(language=language)
-        prompt = self._build_streaming_conditioned_prompt(
-            codec_input=codec_input,
-            instruct=instruct,
-            initial_text=initial_text,
-            include_initial_eos=include_initial_eos,
-            anchor_text=anchor_text,
-            anchor_code=anchor_code,
-        )
-        prompt.metadata.update(
-            {
-                "mode": "voice_design",
-                "language": language,
-                "instruct": instruct or "",
-                "streaming_mode": True,
-                "include_initial_eos": bool(include_initial_eos),
             }
         )
         return prompt
